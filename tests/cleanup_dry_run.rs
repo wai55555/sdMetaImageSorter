@@ -770,6 +770,47 @@ fn help_and_version_are_available() {
     );
 }
 
+/// §6.2 注記: AVIF は fast_meta 未対応のため常に None になり、戻し対象になる。
+/// バイナリ経由（exit code・表示）で固定する。
+#[test]
+fn avif_file_is_returned_as_none_through_the_binary() {
+    let dir = TempDir::new();
+    let comfy = dir.path.join("comfyui_img");
+    fs::create_dir_all(&comfy).unwrap();
+    fs::write(comfy.join("photo.avif"), b"not really avif").unwrap();
+
+    let output = run_dry(&[&comfy], &[]);
+    let out = stdout(&output);
+    assert_eq!(exit_code(&output), 0, "{out}{}", stderr(&output));
+    assert!(
+        out.contains("走査 1 = 残留（正しい仕分け） 0 + 残留（判定材料なし） 0 + 戻し（None） 1"),
+        "{out}"
+    );
+    assert!(out.contains("戻し予定: photo.avif（None）"), "{out}");
+    assert!(out.contains("フォルダ: 削除予定"), "{out}");
+}
+
+/// NFR-ROB-01・§10.2: 走査できないファイルはエラーとして数え、戻さない（None 誤検知にしない）。
+/// バイナリ経由で終了コード 1 と個別行の表示まで固定する。
+#[test]
+fn unreadable_file_is_an_error_and_is_not_returned() {
+    let dir = TempDir::new();
+    let webui = dir.path.join("webui_img");
+    fs::create_dir_all(&webui).unwrap();
+    fs::write(webui.join("empty.png"), b"").unwrap();
+    write_a1111(&webui, "a1111.png");
+
+    let output = run_dry(&[&webui], &[]);
+    let out = stdout(&output);
+    assert_eq!(exit_code(&output), 1, "{out}{}", stderr(&output));
+    assert!(
+        out.contains("走査 2 = 残留（正しい仕分け） 1 + 残留（判定材料なし） 0 + 戻し（None） 0 + 戻し（誤配置） 0 + 衝突スキップ 0 + エラー 1"),
+        "{out}"
+    );
+    assert!(out.contains("エラー: empty.png（"), "{out}");
+    assert!(!out.contains("戻し予定: empty.png"), "{out}");
+}
+
 /// Phase 1: 本実行（移動・削除）はまだ有効化していない。何も変えずに終了コード 2。
 #[test]
 fn real_run_is_not_enabled_in_phase_one() {
