@@ -101,11 +101,12 @@ pub fn snapshot(folder: &Path, category: Option<Category>) -> Result<Snapshot, S
             .map_err(|error| format!("属性取得に失敗（{}）: {}", name, error))?;
 
         // 種別の優先順位: REPARSE_POINT は種別を問わずリンク。残りでディレクトリ／通常ファイルを分ける。
+        // 対象拡張子でも通常ファイルでないもの（FIFO・ソケット・デバイス等）は判定対象にしない。
         let kind = if metadata_is_reparse(&metadata) {
             EntryKind::Link
         } else if metadata.is_dir() {
             EntryKind::Directory
-        } else if is_supported_image_path(&path) {
+        } else if metadata.is_file() && is_supported_image_path(&path) {
             EntryKind::ImageFile
         } else {
             EntryKind::OtherFile
@@ -329,6 +330,27 @@ mod tests {
         fs::write(root.join("x.avif"), b"not really avif").unwrap();
         let snapshot = snapshot(&root, Some(Category::ComfyUI)).unwrap();
         assert_eq!(snapshot.files[0].verdict, Verdict::ReturnNone);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// 対象拡張子でも通常ファイルでないエントリは走査しない（FR-SCN-03・NFR-ROB-01）。
+    /// FIFO は読み取りで止まり得るため、判定対象に入れず「対象外残留」として数える。
+    #[cfg(unix)]
+    #[test]
+    fn non_regular_files_are_not_scanned() {
+        let root = temp_dir("fifo");
+        let fifo = root.join("pipe.png");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed");
+        let snapshot = snapshot(&root, Some(Category::WebUI)).unwrap();
+        assert!(snapshot.files.is_empty(), "FIFO must not be scanned");
+        assert!(snapshot
+            .entries
+            .iter()
+            .any(|(name, kind)| name == "pipe.png" && *kind == EntryKind::OtherFile));
         fs::remove_dir_all(root).unwrap();
     }
 }
