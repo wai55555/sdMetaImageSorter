@@ -26,16 +26,22 @@ pub fn print_folder(report: &FolderReport) {
     }
 
     match report.scanned {
-        Some(_) => println!("  集計: {}", counts_line(&report.counts)),
-        None => println!("  集計: 走査 不明（相 1 の直下読込に失敗したため判定していません）"),
+        Some(_) => {
+            println!("  集計: {}", counts_line(&report.counts));
+            println!(
+                "  対象外残留: {}（通常ファイル（その他） {} / ディレクトリ {} / リンク・リパースポイント {}）",
+                report.non_target.iter().sum::<usize>(),
+                report.non_target[0],
+                report.non_target[1],
+                report.non_target[2]
+            );
+        }
+        // 直下を読めていないフォルダでは、残留の内訳と同じく 0 件と断定しない（FR-RPT-01 (a)）。
+        None => {
+            println!("  集計: 走査 不明（相 1 の直下読込に失敗したため判定していません）");
+            println!("  対象外残留: 不明");
+        }
     }
-    println!(
-        "  対象外残留: {}（通常ファイル（その他） {} / ディレクトリ {} / リンク・リパースポイント {}）",
-        report.non_target.iter().sum::<usize>(),
-        report.non_target[0],
-        report.non_target[1],
-        report.non_target[2]
-    );
 
     if !report.returns.is_empty() {
         let listed: Vec<String> = report
