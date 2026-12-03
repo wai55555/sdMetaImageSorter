@@ -327,6 +327,24 @@ fn conditional_xmp_cases_follow_the_sorter_corpus() {
     assert!(out.contains("戻し予定: description_only.png（None）"), "{out}");
 }
 
+/// §7.2: 戻し予定の一覧もファイル名昇順（`read_dir` の OS 依存順に左右されない）。
+#[test]
+fn returned_files_are_listed_in_name_order() {
+    let dir = TempDir::new();
+    let webui = dir.path.join("webui_img");
+    for name in ["b.png", "C.png", "a.png"] {
+        write_png(&webui, name, &[text_chunk("Software", "Celsys Studio Tool")]);
+    }
+
+    let output = run_dry(&[&webui], &[]);
+    let out = stdout(&output);
+    assert_eq!(exit_code(&output), 0, "{out}{}", stderr(&output));
+    assert!(
+        out.contains("戻し予定: a.png（None）, b.png（None）, C.png（None）"),
+        "{out}"
+    );
+}
+
 /// FR-CLI-02: dry-run はファイル配置もフォルダも一切変えない。
 #[test]
 fn dry_run_does_not_touch_the_file_system() {

@@ -165,6 +165,13 @@ pub fn simulate(
                 }
             }
         }
+        // 表示用の戻し予定一覧も、相 2 と同じファイル名昇順に固定する（§7.2 の決定的順序）。
+        reports[index].returns.sort_by(|left, right| {
+            left.0
+                .to_lowercase()
+                .cmp(&right.0.to_lowercase())
+                .then_with(|| left.0.cmp(&right.0))
+        });
         // §7.3 の検算式: 走査数＝6 カテゴリの和。
         debug_assert_eq!(
             snapshot.files.len(),
