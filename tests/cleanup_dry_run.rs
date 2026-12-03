@@ -422,10 +422,13 @@ fn conditional_xmp_cases_follow_the_sorter_corpus() {
         "text_xmp.png",
         &[text_chunk("XML:com.adobe.xmp", packet)],
     );
+    // 負例も正例と同じ well-formed な包みで、`dc:description` だけを持つパケットにする
+    // （不正形式のパケットをパーサが拒否して None になった、という取り違えを避ける）。
+    let description_only = "<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><rdf:Description xmlns:dc='http://purl.org/dc/elements/1.1/'><dc:description>a cat --ar 1:1 --v 6</dc:description></rdf:Description></rdf:RDF></x:xmpmeta>";
     write_png(
         &webui,
         "description_only.png",
-        &[text_chunk("XML:com.adobe.xmp", "<x:xmpmeta><dc:description>a cat --ar 1:1 --v 6</dc:description></x:xmpmeta>")],
+        &[text_chunk("XML:com.adobe.xmp", description_only)],
     );
 
     let output = run_dry(&[&webui], &[]);
