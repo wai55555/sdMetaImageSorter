@@ -51,8 +51,6 @@ impl FileStamp {
     }
 
     /// 移動直前の再検証（FR-MOV-02）。スナップショットと一致するか。
-    /// Phase 2 の移動実装で使う（Phase 1 では単体テストのみ）。
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn matches(&self, metadata: &fs::Metadata) -> bool {
         let current = FileStamp {
             size: metadata.len(),

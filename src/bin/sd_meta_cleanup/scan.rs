@@ -55,8 +55,8 @@ impl Verdict {
 pub struct FileJudgement {
     pub name: String,
     pub lower: String,
-    /// 相 1 のサイズと更新時刻（FR-MOV-02 の移動直前再検証で使う。Phase 2 で参照する）。
-    #[cfg_attr(not(test), allow(dead_code))]
+    pub path: PathBuf,
+    /// 相 1 のサイズと更新時刻（FR-MOV-02 の移動直前再検証で使う）。
     pub stamp: Option<FileStamp>,
     pub verdict: Verdict,
 }
@@ -124,6 +124,7 @@ pub fn snapshot(folder: &Path, category: Option<Category>) -> Result<Snapshot, S
             Err(error) => snapshot.files.push(FileJudgement {
                 lower: name.to_lowercase(),
                 name,
+                path,
                 stamp: None,
                 verdict: Verdict::Error(format!("サイズ・更新時刻の取得に失敗: {}", error)),
             }),
@@ -149,6 +150,7 @@ pub fn snapshot(folder: &Path, category: Option<Category>) -> Result<Snapshot, S
             FileJudgement {
                 lower: name.to_lowercase(),
                 name,
+                path,
                 stamp: Some(stamp),
                 verdict,
             }
