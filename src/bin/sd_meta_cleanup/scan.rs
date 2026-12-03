@@ -8,6 +8,8 @@ use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 
+use rayon::prelude::*;
+
 use sd_meta_tools::classifier::{ClassifierSink, TargetType};
 use sd_meta_tools::common::is_supported_image_path;
 
@@ -128,25 +130,31 @@ pub fn snapshot(folder: &Path, category: Option<Category>) -> Result<Snapshot, S
         }
     }
 
-    for (name, path, stamp) in candidates {
-        let verdict = match decide_file(&path) {
-            Err(reason) => Verdict::Error(reason),
-            Ok(None) => Verdict::ReturnNone,
-            Ok(Some(target)) => match category {
-                Some(expected) if Category::from_target(target) == Some(expected) => {
-                    Verdict::KeepCorrect
-                }
-                Some(_) => Verdict::ReturnMisplaced,
-                None => Verdict::KeepUnknown,
-            },
-        };
-        snapshot.files.push(FileJudgement {
-            lower: name.to_lowercase(),
-            name,
-            stamp: Some(stamp),
-            verdict,
-        });
-    }
+    // 判定（走査）はこの相だけ並列化してよい（NFR-PERF-02）。`collect` は添字順を保つため、
+    // files の並びは候補の積み上げ順のまま決定的になる（表示順は plan 側で名前順に固定する）。
+    let judged: Vec<FileJudgement> = candidates
+        .into_par_iter()
+        .map(|(name, path, stamp)| {
+            let verdict = match decide_file(&path) {
+                Err(reason) => Verdict::Error(reason),
+                Ok(None) => Verdict::ReturnNone,
+                Ok(Some(target)) => match category {
+                    Some(expected) if Category::from_target(target) == Some(expected) => {
+                        Verdict::KeepCorrect
+                    }
+                    Some(_) => Verdict::ReturnMisplaced,
+                    None => Verdict::KeepUnknown,
+                },
+            };
+            FileJudgement {
+                lower: name.to_lowercase(),
+                name,
+                stamp: Some(stamp),
+                verdict,
+            }
+        })
+        .collect();
+    snapshot.files.extend(judged);
 
     Ok(snapshot)
 }
