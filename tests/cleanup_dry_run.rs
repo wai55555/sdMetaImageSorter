@@ -479,6 +479,9 @@ fn keep_empty_folders_keeps_both_the_child_and_the_parent() {
     );
     assert!(!out.contains("フォルダ: 削除予定"), "{out}");
     assert!(out.contains("存続予定フォルダ数: 2"), "{out}");
+    // 存続したフォルダも残留内訳を出す（空のためエントリ総数は 0）。
+    let child_block = folder_block(&out, "child_img");
+    assert!(child_block.contains("残留内訳: エントリ総数 0"), "{out}");
     // 子のエントリが親の残留として残るため、親は「残留」で存続する。
     assert!(out.contains("フォルダ: 存続予定（残留のため削除しない）"), "{out}");
 }

@@ -80,6 +80,7 @@ pub fn print_folder(report: &FolderReport) {
         }
         DeleteOutcome::KeptByOption => {
             println!("  フォルダ: 存続予定（保持オプション --keep-empty-folders により削除しない）");
+            println!("  残留内訳: {}", breakdown_line(report.breakdown.as_ref()));
         }
         DeleteOutcome::KeptResidual => {
             println!("  フォルダ: 存続予定（残留のため削除しない）");
