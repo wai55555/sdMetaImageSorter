@@ -103,6 +103,61 @@ fn write_comfy(directory: &Path, name: &str) {
     write_png(directory, name, &[text_chunk("workflow", "{}")]);
 }
 
+/// JPEG に JPEG COM（コメント）を 1 つ持たせた最小構成。
+fn jpeg_with_comment(text: &str) -> Vec<u8> {
+    let mut jpeg = b"\xff\xd8".to_vec();
+    jpeg.extend_from_slice(&[0xff, 0xfe]);
+    jpeg.extend_from_slice(&((text.len() + 2) as u16).to_be_bytes());
+    jpeg.extend_from_slice(text.as_bytes());
+    jpeg.extend_from_slice(b"\xff\xda");
+    jpeg
+}
+
+/// 1 エントリだけを持つリトルエンディアンの TIFF（EXIF 本体）。
+fn tiff_with_ascii_tag(tag: u16, field_type: u16, value: &[u8]) -> Vec<u8> {
+    let value_offset = 8 + 2 + 12 + 4; // ヘッダ + エントリ数 + エントリ + 次IFD
+    let mut tiff = b"II*\0".to_vec();
+    tiff.extend_from_slice(&8u32.to_le_bytes());
+    tiff.extend_from_slice(&1u16.to_le_bytes());
+    tiff.extend_from_slice(&tag.to_le_bytes());
+    tiff.extend_from_slice(&field_type.to_le_bytes());
+    tiff.extend_from_slice(&(value.len() as u32).to_le_bytes());
+    tiff.extend_from_slice(&(value_offset as u32).to_le_bytes());
+    tiff.extend_from_slice(&0u32.to_le_bytes());
+    tiff.extend_from_slice(value);
+    tiff
+}
+
+/// JPEG の APP1 に EXIF（1 タグ）を格納した最小構成。
+fn jpeg_with_exif_tag(tag: u16, field_type: u16, value: &[u8]) -> Vec<u8> {
+    let tiff = tiff_with_ascii_tag(tag, field_type, value);
+    let mut payload = b"Exif\0\0".to_vec();
+    payload.extend_from_slice(&tiff);
+    let mut jpeg = b"\xff\xd8".to_vec();
+    jpeg.extend_from_slice(&[0xff, 0xe1]);
+    jpeg.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+    jpeg.extend_from_slice(&payload);
+    jpeg.extend_from_slice(b"\xff\xda");
+    jpeg
+}
+
+/// WebP の RIFF コンテナに 1 チャンクだけ格納した最小構成。
+fn webp_with_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut chunk = Vec::new();
+    chunk.extend_from_slice(kind);
+    chunk.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    chunk.extend_from_slice(data);
+    if data.len() % 2 != 0 {
+        chunk.push(0);
+    }
+    let mut body = b"WEBP".to_vec();
+    body.extend_from_slice(&chunk);
+    let mut image = b"RIFF".to_vec();
+    image.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    image.extend_from_slice(&body);
+    image
+}
+
 fn run(args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_sd_meta_cleanup"))
         .args(args)
@@ -297,6 +352,53 @@ fn unknown_img_folder_returns_only_none_and_is_listed_in_the_summary() {
     // FR-RPT-03: 保守規則が効くフォルダは名前つきで一覧に出す。
     assert!(out.contains("対応付けできないフォルダ: 1"), "{out}");
     assert!(out.contains("photo_img（末尾 _img / _image のみ。None のみ戻します）"), "{out}");
+}
+
+/// §10.1: PNG 以外の担体（JPEG EXIF・JPEG COM・WebP XMP）でも判定が一致する。
+#[test]
+fn jpeg_and_webp_files_are_judged_like_the_sorter_corpus() {
+    let dir = TempDir::new();
+    let webui = dir.path.join("webui_img");
+    fs::create_dir_all(&webui).unwrap();
+
+    // P-02: EXIF UserComment の A1111 本文 → WebUI（正例）。
+    fs::write(
+        webui.join("exif_a1111.jpg"),
+        jpeg_with_exif_tag(
+            0x9286,
+            7,
+            b"ASCII\0\0\0a cat\nNegative prompt: blur\nSteps: 20",
+        ),
+    )
+    .unwrap();
+    // P-14: JPEG COM に A1111 の両マーカー → WebUI（正例）。
+    fs::write(
+        webui.join("com_both.jpg"),
+        jpeg_with_comment("a cat\nNegative prompt: blur\nSteps: 20"),
+    )
+    .unwrap();
+    // P-13: WebP の XMP AIPromptInformation → WebUI（正例）。
+    let packet = "<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><rdf:Description xmlns:i='http://iptc.org/std/Iptc4xmpExt/2008-02-29/'><i:AIPromptInformation>a cat</i:AIPromptInformation></rdf:Description></rdf:RDF></x:xmpmeta>";
+    fs::write(webui.join("webp_xmp.webp"), webp_with_chunk(b"XMP ", packet.as_bytes())).unwrap();
+
+    // N-11: JPEG COM に片方のマーカーだけ → None（負例）。
+    fs::write(
+        webui.join("com_one.jpg"),
+        jpeg_with_comment("Steps: 20 photo comment"),
+    )
+    .unwrap();
+    // N-06: WebP の XMP CreatorTool が Photoshop → None（負例）。
+    let adobe = "<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><rdf:Description xmlns:xmp='http://ns.adobe.com/xap/1.0/' xmp:CreatorTool='Adobe Photoshop 25.0'/></rdf:RDF></x:xmpmeta>";
+    fs::write(webui.join("webp_adobe.webp"), webp_with_chunk(b"XMP ", adobe.as_bytes())).unwrap();
+
+    let output = run_dry(&[&webui], &[]);
+    let out = stdout(&output);
+    assert_eq!(exit_code(&output), 0, "{out}{}", stderr(&output));
+    assert!(
+        out.contains("走査 5 = 残留（正しい仕分け） 3 + 残留（判定材料なし） 0 + 戻し（None） 2 + 戻し（誤配置） 0 + 衝突スキップ 0 + エラー 0"),
+        "{out}"
+    );
+    assert!(out.contains("戻し予定: com_one.jpg（None）, webp_adobe.webp（None）"), "{out}");
 }
 
 /// §10.1 条件付きケース: XMP の AIPromptInformation は WebUI（sorter の期待値どおり）。
