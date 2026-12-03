@@ -5,7 +5,7 @@
 //! （上書きしない）を移動モード固定でそのまま使う（FR-MOV-02・FR-MOV-03）。
 //! 移動は逐次実行する（NFR-PERF-02: 並列にすると排他作成の勝者が実行ごとに変わる）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -31,8 +31,10 @@ pub fn execute(
     let order = folder_order(targets);
     let return_order = return_plan(snapshots);
 
-    // 相 2: 開始時の戻し先読込可否（本実行・dry-run 共通の確認）。
+    // 相 2: 開始時の戻し先読込可否。同時に、戻し先の占有（小文字化したエントリ名）を
+    // 親フォルダごとに 1 回だけ列挙して使い回す（衝突判定を dry-run と同じ照合にする）。
     let mut aborts: Vec<Option<String>> = vec![None; targets.len()];
+    let mut occupancy: Occupancy = BTreeMap::new();
     for &index in &order {
         if return_order[index].is_empty() {
             continue;
@@ -41,7 +43,11 @@ pub fn execute(
             aborts[index] = Some("親フォルダを取得できません".to_string());
             continue;
         };
-        if let Err(reason) = check_readable(parent) {
+        let key = path_key(parent);
+        if !occupancy.contains_key(&key) {
+            occupancy.insert(key.clone(), read_names(parent));
+        }
+        if let Some(Err(reason)) = occupancy.get(&key) {
             aborts[index] = Some(format!(
                 "戻し先（親フォルダ）の読込に失敗: {}（{}）",
                 parent.display(),
@@ -73,9 +79,21 @@ pub fn execute(
         let snapshot = snapshots[index].as_ref().ok().expect("相 1 成功");
         for &file_index in &return_order[index] {
             let file = &snapshot.files[file_index];
-            let destination = parent.join(&file.name);
+            // 戻し先の名前は元の OS 文字列のまま使う（表示用の lossy 名で改名しない）。
+            let destination = parent.join(&file.file_name);
 
-            // FR-MOV-02: 戻し先の事前存在確認（リンクを辿らない）。同名があれば移動しない。
+            // FR-MOV-02: 戻し先の事前存在確認。大小文字を区別しない照合で、dry-run の
+            // 衝突予測と同じ判定にする（`A.PNG` がある親へ `a.png` を戻さない）。
+            let occupied = occupancy
+                .get(&parent_key)
+                .and_then(|names| names.as_ref().ok())
+                .is_some_and(|names| names.contains(&file.lower));
+            if occupied {
+                record_collision(&mut reports, index, file);
+                continue;
+            }
+
+            // 同じく FR-MOV-02: その時点の状態に対する確認（リンクを辿らない）。
             match fs::symlink_metadata(&destination) {
                 Ok(_) => {
                     record_collision(&mut reports, index, file);
@@ -102,6 +120,7 @@ pub fn execute(
             // FR-MOV-03: 移動モード固定（コピーを残さない）。
             match transfer_no_replace(&file.path, &destination, false) {
                 Ok(Transfer::Done) => {
+                    mark_occupied(&mut occupancy, &parent_key, &file.lower);
                     returned_in
                         .entry(parent_key.clone())
                         .or_default()
@@ -109,6 +128,12 @@ pub fn execute(
                 }
                 Ok(Transfer::SourceRemains(message)) => {
                     // 戻し先への作成は完了している（複製が残る）。ファイルはフォルダ内に残る。
+                    // 戻し先には実体があるので占有に加え、残留内訳にも戻入として数える。
+                    mark_occupied(&mut occupancy, &parent_key, &file.lower);
+                    returned_in
+                        .entry(parent_key.clone())
+                        .or_default()
+                        .push(file.lower.clone());
                     record_move_error(
                         &mut reports,
                         index,
@@ -253,13 +278,25 @@ pub fn execute(
     }
 }
 
-/// フォルダ直下を最後まで列挙できるか（§7.2 共通規則: 個別エントリの失敗は読込全体の失敗）。
-fn check_readable(path: &Path) -> Result<(), String> {
+/// 戻し先の占有（小文字化したエントリ名）。親フォルダごとに 1 回だけ列挙する。
+type Occupancy = BTreeMap<String, Result<BTreeSet<String>, String>>;
+
+/// フォルダ直下のエントリ名（小文字化）。個別エントリの失敗は読込全体の失敗とみなす。
+fn read_names(path: &Path) -> Result<BTreeSet<String>, String> {
     let reader = fs::read_dir(path).map_err(|error| error.to_string())?;
+    let mut names = BTreeSet::new();
     for entry in reader {
-        entry.map_err(|error| error.to_string())?;
+        let entry = entry.map_err(|error| error.to_string())?;
+        names.insert(entry.file_name().to_string_lossy().to_lowercase());
     }
-    Ok(())
+    Ok(names)
+}
+
+/// 戻した名前を占有へ反映する（同じ親へ同名を戻す 2 件目を衝突にする）。
+fn mark_occupied(occupancy: &mut Occupancy, parent_key: &str, lower: &str) {
+    if let Some(Ok(names)) = occupancy.get_mut(parent_key) {
+        names.insert(lower.to_string());
+    }
 }
 
 /// FR-MOV-02: 移動直前の移動元再検証。
@@ -297,6 +334,23 @@ mod tests {
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    /// 占有は小文字化した名前で持つため、大小文字だけが違う同名も衝突として扱える
+    /// （区別するファイルシステムでも dry-run の予測と一致させるための前提）。
+    #[test]
+    fn occupancy_names_are_lowercased() {
+        let root = temp_dir("occupancy");
+        fs::write(root.join("A.PNG"), b"x").unwrap();
+        let key = path_key(&root);
+        let mut occupancy: Occupancy = BTreeMap::new();
+        occupancy.insert(key.clone(), read_names(&root));
+        let names = occupancy[&key].as_ref().unwrap();
+        assert!(names.contains("a.png"), "{names:?}");
+        // 戻した名前も占有へ反映され、同じ親への 2 件目が衝突になる。
+        mark_occupied(&mut occupancy, &key, "b.png");
+        assert!(occupancy[&key].as_ref().unwrap().contains("b.png"));
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// 相 1 の記録と一致する通常ファイルだけを移動対象にする（FR-MOV-02）。

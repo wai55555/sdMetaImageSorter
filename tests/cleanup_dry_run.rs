@@ -594,8 +594,9 @@ fn keep_empty_folders_keeps_both_the_child_and_the_parent() {
     );
     let out = stdout(&output);
     assert_eq!(exit_code(&output), 0, "{out}{}", stderr(&output));
+    // 処理前から空だったことが分かる形で存続する。
     assert!(
-        out.contains("フォルダ: 存続予定（保持オプション --keep-empty-folders により削除しない）"),
+        out.contains("フォルダ: 存続予定（保持オプション --keep-empty-folders により削除しない。処理前から空）"),
         "{out}"
     );
     assert!(!out.contains("フォルダ: 削除予定"), "{out}");

@@ -117,10 +117,17 @@ pub fn print_folder(report: &FolderReport, mode: Mode) {
                 println!("  フォルダ: {}", label);
             }
         }
-        DeleteOutcome::KeptByOption { .. } => {
+        DeleteOutcome::KeptByOption { already_empty } => {
+            // 処理前から空だった場合は、削除済みの場合と同じく区別して分かるようにする。
+            let note = if *already_empty {
+                "。処理前から空"
+            } else {
+                ""
+            };
             println!(
-                "  フォルダ: {}（保持オプション --keep-empty-folders により削除しない）",
-                mode.planned("存続予定", "存続")
+                "  フォルダ: {}（保持オプション --keep-empty-folders により削除しない{}）",
+                mode.planned("存続予定", "存続"),
+                note
             );
             println!("  残留内訳: {}", breakdown_line(report.breakdown.as_ref()));
         }

@@ -147,6 +147,27 @@ fn tree(root: &Path) -> Vec<String> {
     entries
 }
 
+/// Windows でフォルダ直下の列挙を拒否（icacls (RD)）する。設定できない環境では false。
+#[cfg(windows)]
+fn deny_listing(path: &Path) -> bool {
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    Command::new("icacls")
+        .arg(path)
+        .args(["/deny", &format!("{}:(RD)", user)])
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn allow_listing(path: &Path) {
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    let _ = Command::new("icacls")
+        .arg(path)
+        .args(["/remove:d", &user])
+        .output();
+}
+
 /// 全件戻ったフォルダは削除され、ファイルは親へ移る（FR-MOV-01・FR-MOV-04）。
 #[test]
 fn a_folder_whose_files_all_return_is_deleted() {
@@ -256,14 +277,22 @@ fn keep_empty_folders_leaves_the_folder_in_place() {
     let dir = TempDir::new();
     let webui = dir.path.join("webui_img");
     write_celsys(&webui, "celsys.png");
+    // 処理前から空のフォルダも、同じ指定でどう扱われたかが分かるようにする。
+    let was_empty = dir.path.join("empty_img");
+    fs::create_dir_all(&was_empty).unwrap();
 
-    let output = run(&[&webui], &["--keep-empty-folders"]);
+    let output = run(&[&webui, &was_empty], &["--keep-empty-folders"]);
     let out = stdout(&output);
     assert_eq!(exit_code(&output), 0, "{out}{}", stderr(&output));
     assert!(
         out.contains("フォルダ: 存続（保持オプション --keep-empty-folders により削除しない）"),
         "{out}"
     );
+    assert!(
+        out.contains("フォルダ: 存続（保持オプション --keep-empty-folders により削除しない。処理前から空）"),
+        "{out}"
+    );
+    assert!(was_empty.is_dir());
     assert!(dir.path.join("celsys.png").is_file());
     assert!(webui.is_dir(), "the folder must be kept");
     assert!(out.contains("削除フォルダ数: 0"), "{out}");
@@ -375,8 +404,11 @@ fn dry_run_predictions_match_the_real_run() {
     write_a1111(&photo, "unknown_stays.png");
     // swarmui_img: 全件戻る → 削除。
     write_celsys(&swarm, "only.png");
-    // 衝突を 1 件作る。
+    // 対応付けなしのフォルダで、親の同名（大小文字だけが違う）と衝突する誤検知。
+    write_celsys(&photo, "case.png");
+    // 衝突を 2 件作る（完全一致 1 件・大小文字違い 1 件）。
     fs::write(dir.path.join("returns.png"), b"existing").unwrap();
+    fs::write(dir.path.join("case.PNG"), b"existing").unwrap();
 
     let before = tree(&dir.path);
     let dry = run(&[&webui, &photo, &swarm], &["--dry-run"]);
@@ -388,6 +420,8 @@ fn dry_run_predictions_match_the_real_run() {
     assert!(dry_out.contains("削除予定フォルダ数: 1"), "{dry_out}");
     assert!(dry_out.contains("存続予定フォルダ数: 2"), "{dry_out}");
     assert!(dry_out.contains("衝突予測: returns.png"), "{dry_out}");
+    // 大小文字だけが違う同名も衝突として予測する。
+    assert!(dry_out.contains("衝突予測: case.png"), "{dry_out}");
 
     let real = run(&[&webui, &photo, &swarm], &[]);
     let real_out = stdout(&real);
@@ -397,6 +431,10 @@ fn dry_run_predictions_match_the_real_run() {
     assert!(real_out.contains("削除フォルダ数: 1"), "{real_out}");
     assert!(real_out.contains("残ったフォルダ数: 2"), "{real_out}");
     assert!(real_out.contains("衝突スキップ: returns.png"), "{real_out}");
+    assert!(real_out.contains("衝突スキップ: case.png"), "{real_out}");
+    // 大小文字違いの衝突では移動しておらず、親に同名の別ファイルも増えていない。
+    assert!(photo.join("case.png").is_file());
+    assert_eq!(fs::read(dir.path.join("case.PNG")).unwrap(), b"existing");
     // 実際の配置も予測どおり。
     assert!(dir.path.join("unknown_returns.png").is_file());
     assert!(dir.path.join("only.png").is_file());
@@ -405,4 +443,165 @@ fn dry_run_predictions_match_the_real_run() {
     assert!(webui.join("returns.png").is_file());
     assert!(webui.join("keep.png").is_file());
     assert_eq!(fs::read(dir.path.join("returns.png")).unwrap(), b"existing");
+}
+
+/// §10.2 入れ子の同名ケース: 子の戻し対象は衝突し、親自身の戻し対象は祖父へ戻る。
+#[test]
+fn nested_folders_with_the_same_name_collide_in_the_child() {
+    let dir = TempDir::new();
+    let parent = dir.path.join("parent_img");
+    let child = parent.join("child_img");
+    write_celsys(&parent, "same.png");
+    write_celsys(&child, "same.png");
+
+    let output = run(&[&parent, &child], &[]);
+    let out = stdout(&output);
+    assert_eq!(exit_code(&output), 1, "{out}{}", stderr(&output));
+    // 子は親に同名があるため戻せない。
+    assert!(out.contains("衝突スキップ: same.png"), "{out}");
+    assert!(child.join("same.png").is_file());
+    // 親自身の分は祖父へ戻る。
+    assert!(dir.path.join("same.png").is_file());
+    assert!(!parent.join("same.png").exists());
+    assert!(out.contains("削除フォルダ数: 0"), "{out}");
+}
+
+/// FR-RPT-01 (a): 相 1 で直下が読めないフォルダは、判定不能として存続し内訳は不明。
+#[cfg(windows)]
+#[test]
+fn an_unreadable_folder_is_reported_as_not_judgeable() {
+    let dir = TempDir::new();
+    let webui = dir.path.join("webui_img");
+    write_celsys(&webui, "a.png");
+    if !deny_listing(&webui) {
+        eprintln!("skipped: cannot deny list permission on this environment");
+        return;
+    }
+    let dry = run(&[&webui], &["--dry-run"]);
+    let real = run(&[&webui], &[]);
+    allow_listing(&webui);
+
+    for (label, output) in [("dry-run", &dry), ("real", &real)] {
+        let out = stdout(output);
+        assert_eq!(exit_code(output), 1, "{label}: {out}{}", stderr(output));
+        assert!(
+            out.contains("フォルダ: 判定不能のため存続（フォルダ単位エラー）"),
+            "{label}: {out}"
+        );
+        assert!(out.contains("残留内訳: 不明"), "{label}: {out}");
+        assert!(out.contains("対象外残留: 不明"), "{label}: {out}");
+        assert!(out.contains("走査 不明"), "{label}: {out}");
+    }
+    // 読めなかったフォルダは削除しない。
+    assert!(webui.is_dir());
+    assert!(webui.join("a.png").is_file());
+}
+
+/// FR-RPT-01 (b): 戻し先が読めないフォルダでも、子からの戻入は残留内訳に含める。
+#[cfg(windows)]
+#[test]
+fn a_folder_whose_parent_is_unreadable_counts_returns_from_its_child() {
+    let dir = TempDir::new();
+    let denied = dir.path.join("denied_dir");
+    let parent = denied.join("parent_img");
+    let child = parent.join("child_img");
+    write_celsys(&parent, "own.png");
+    write_celsys(&child, "inner.png");
+    if !deny_listing(&denied) {
+        eprintln!("skipped: cannot deny list permission on this environment");
+        return;
+    }
+    let output = run(&[&parent, &child], &[]);
+    allow_listing(&denied);
+
+    let out = stdout(&output);
+    assert_eq!(exit_code(&output), 1, "{out}{}", stderr(&output));
+    // 親の戻しは中止され、自分の負例はエラーとして残る。
+    assert!(out.contains("フォルダ: 存続（相 2 で戻し中止）"), "{out}");
+    // 子からの戻入は成功し、子は削除される。
+    assert!(parent.join("inner.png").is_file(), "{out}");
+    assert!(!child.exists(), "{out}");
+    // 内訳は スナップショット（own.png + child_img）− 子の削除 ＋ 戻入（inner.png）。
+    assert!(
+        out.contains("エントリ総数 2（通常ファイル（対象拡張子） 2 / 通常ファイル（その他） 0 / ディレクトリ 0 / リンク・リパースポイント 0）／スナップショット時点に無かったエントリ 1"),
+        "{out}"
+    );
+}
+
+/// FR-MOV-02: 戻し先への作成後に元ファイルを削除できなかった場合はエラーとして残し、
+/// 戻し先に複製が残っている旨を個別行で報告する（上書きや消失は起こさない）。
+#[cfg(windows)]
+#[test]
+fn a_source_that_cannot_be_removed_is_reported_as_an_error() {
+    let dir = TempDir::new();
+    let webui = dir.path.join("webui_img");
+    write_celsys(&webui, "a.png");
+    let source = webui.join("a.png");
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    let denied = Command::new("icacls")
+        .arg(&source)
+        .args(["/deny", &format!("{}:(DE)", user)])
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false);
+    if !denied {
+        eprintln!("skipped: cannot deny delete permission on this environment");
+        return;
+    }
+    let output = run(&[&webui], &[]);
+    let _ = Command::new("icacls")
+        .arg(&source)
+        .args(["/remove:d", &user])
+        .output();
+
+    let out = stdout(&output);
+    assert_eq!(exit_code(&output), 1, "{out}{}", stderr(&output));
+    assert!(out.contains("エラー: a.png（戻し先への作成は完了したが元ファイルを削除できません"), "{out}");
+    // 戻し先にも複製が残り、元もフォルダ内に残る（消失しない）。
+    assert!(dir.path.join("a.png").is_file());
+    assert!(source.is_file());
+    assert!(out.contains("フォルダ: 存続（残留のため削除しない）"), "{out}");
+}
+
+/// 復元したファイルの名前は元のまま（表示用の変換で別名にならない）。
+#[test]
+fn returned_files_keep_their_original_name() {
+    let dir = TempDir::new();
+    let webui = dir.path.join("webui_img");
+    write_celsys(&webui, "日本語のファイル名.png");
+    write_celsys(&webui, "with space & symbol.png");
+
+    let output = run(&[&webui], &[]);
+    let out = stdout(&output);
+    assert_eq!(exit_code(&output), 0, "{out}{}", stderr(&output));
+    assert!(dir.path.join("日本語のファイル名.png").is_file());
+    assert!(dir.path.join("with space & symbol.png").is_file());
+}
+
+/// 有効な Unicode でないファイル名でも、元の名前のまま戻す（置換文字の別名を作らない）。
+#[cfg(windows)]
+#[test]
+fn returned_files_keep_names_that_are_not_valid_unicode() {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    let dir = TempDir::new();
+    let webui = dir.path.join("webui_img");
+    fs::create_dir_all(&webui).unwrap();
+    // 対にならない下位サロゲートを含む UTF-16 名（Rust の `str` では表現できない）。
+    let mut wide: Vec<u16> = "broken".encode_utf16().collect();
+    wide.push(0xD800);
+    wide.extend(".png".encode_utf16());
+    let name = OsString::from_wide(&wide);
+    if fs::write(webui.join(&name), b"x").is_err() {
+        eprintln!("skipped: file system rejects a name that is not valid Unicode");
+        return;
+    }
+
+    let output = run(&[&webui], &[]);
+    let out = stdout(&output);
+    assert_eq!(exit_code(&output), 0, "{out}{}", stderr(&output));
+    assert!(dir.path.join(&name).exists(), "the original name must be kept");
+    let replaced = dir.path.join(format!("broken{}.png", '\u{FFFD}'));
+    assert!(!replaced.exists(), "must not rename to the lossy name");
 }
