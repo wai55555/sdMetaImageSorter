@@ -203,6 +203,7 @@ fn folder_block<'a>(out: &'a str, folder_name: &str) -> &'a str {
 }
 
 /// ファイル・フォルダの配置を丸ごと記録する（dry-run が何も変えないことの確認用）。
+/// 名前と種別に加えて、各ファイルのバイト長と内容の CRC32 も記録する（中身の書き換えを検出する）。
 fn tree(root: &Path) -> Vec<String> {
     let mut entries = Vec::new();
     fn walk(directory: &Path, prefix: &str, entries: &mut Vec<String>) {
@@ -214,14 +215,18 @@ fn tree(root: &Path) -> Vec<String> {
         for entry in children {
             let name = entry.file_name().to_string_lossy().into_owned();
             let relative = format!("{}{}", prefix, name);
-            let kind = if entry.file_type().unwrap().is_dir() {
-                "dir"
-            } else {
-                "file"
-            };
-            entries.push(format!("{}|{}", kind, relative));
-            if entry.file_type().unwrap().is_dir() {
+            let is_dir = entry.file_type().unwrap().is_dir();
+            if is_dir {
+                entries.push(format!("dir|{}", relative));
                 walk(&entry.path(), &format!("{}/", relative), entries);
+            } else {
+                let bytes = fs::read(entry.path()).unwrap();
+                entries.push(format!(
+                    "file|{}|len={}|crc32={:08x}",
+                    relative,
+                    bytes.len(),
+                    crc32(&bytes)
+                ));
             }
         }
     }
@@ -474,7 +479,9 @@ fn dry_run_does_not_touch_the_file_system() {
     let out = stdout(&output);
     assert_eq!(exit_code(&output), 1, "{out}{}", stderr(&output));
     assert!(out.contains("衝突予測"), "{out}");
+    // 名前・種別だけでなく、ファイルのバイト長と内容も変わっていないこと。
     assert_eq!(before, tree(&dir.path), "dry-run must not change anything");
+    assert!(before.iter().all(|entry| !entry.starts_with("file|") || entry.contains("crc32=")));
 }
 
 /// FR-MOV-02: 親に同名のエントリがあれば移動せず衝突スキップ（予測）。
