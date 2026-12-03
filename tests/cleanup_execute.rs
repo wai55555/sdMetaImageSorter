@@ -642,7 +642,8 @@ fn a_junction_input_is_warned_about_and_left_alone() {
     );
     assert!(real.join("a.png").is_file(), "the target content must stay");
     assert!(!dir.path.join("a.png").exists());
-    assert!(link.exists(), "the junction itself must not be removed");
+    // ジャンクション自体が残っていること（同名の通常フォルダに置き換わっていないこと）。
+    assert!(is_junction(&link), "the junction itself must not be removed");
 }
 
 /// 戻し先（親）がジャンクションの場合は戻しを中止し、dry-run と本実行で一致する。
@@ -674,8 +675,57 @@ fn a_folder_under_a_junction_parent_aborts_in_both_modes() {
             "{label}: {out}"
         );
     }
-    // 戻していない・削除していない。
+    // 表示行の集合が両モードで一致する（「予定」と「済み」の語だけを吸収して比較する）。
+    assert_eq!(
+        normalize_mode_words(&stdout(&dry)),
+        normalize_mode_words(&stdout(&real_run)),
+        "dry-run and the real run must report the same lines"
+    );
+    // 戻していない・削除していない。ジャンクション親も残っている。
     assert!(folder.join("a.png").is_file());
     assert!(!real.join("a.png").exists());
     assert!(folder.is_dir());
+    assert!(is_junction(&link), "the junction parent must stay a junction");
+}
+
+/// 非 Windows ではジャンクションのテストが対象外であることを、テスト一覧で分かるようにする。
+#[cfg(not(windows))]
+#[test]
+fn junction_coverage_is_out_of_scope_outside_windows() {}
+
+/// パスがジャンクション（リパースポイント）のままかを属性で確認する。
+#[cfg(windows)]
+fn is_junction(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    fs::symlink_metadata(path)
+        .map(|metadata| metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+        .unwrap_or(false)
+}
+
+/// dry-run と本実行で異なる語（「予定」と「済み」）を吸収し、他の表示行を比較できる形にする。
+#[cfg(windows)]
+fn normalize_mode_words(out: &str) -> String {
+    let mut normalized = out.to_string();
+    for (from, to) in [
+        (
+            "--dry-run: 判定と報告のみを行います（ファイル移動・フォルダ削除はしません）",
+            "本実行: 誤検知を親フォルダへ戻し、空になったフォルダを削除します",
+        ),
+        (
+            "[全体サマリ] --dry-run（予定形のラベルで表示します）",
+            "[全体サマリ]",
+        ),
+        ("戻し予定総数", "戻し予定総数"),
+        ("戻し総数", "戻し予定総数"),
+        ("削除フォルダ数", "削除予定フォルダ数"),
+        ("残ったフォルダ数", "存続予定フォルダ数"),
+        ("戻し済み:", "戻し予定:"),
+        ("衝突スキップ:", "衝突予測:"),
+        ("フォルダ: 削除済み", "フォルダ: 削除予定"),
+        ("フォルダ: 存続（", "フォルダ: 存続予定（"),
+    ] {
+        normalized = normalized.replace(from, to);
+    }
+    normalized
 }
