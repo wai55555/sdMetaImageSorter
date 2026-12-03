@@ -558,6 +558,9 @@ fn duplicate_inputs_are_handled_once() {
     write_a1111(&webui, "a1111.png");
     let with_dot = format!("{}{}.", webui.to_string_lossy(), std::path::MAIN_SEPARATOR);
     let upper = webui.to_string_lossy().to_uppercase();
+    // 大小文字を区別しないファイルシステムでのみ大文字表記が同じフォルダを指す。
+    // 区別する場合は存在しないパス（警告）になるので、期待値を環境で分ける。
+    let case_insensitive = Path::new(&upper).is_dir();
     let with_dotdot = dir
         .path
         .join("webui_img")
@@ -573,7 +576,14 @@ fn duplicate_inputs_are_handled_once() {
     let out = stdout(&output);
     assert_eq!(exit_code(&output), 0, "{out}{}", stderr(&output));
     assert!(out.contains("対象フォルダ数: 1"), "{out}");
-    assert!(out.contains("重複入力として除去: 3"), "{out}");
+    assert!(
+        out.contains(&format!(
+            "重複入力として除去: {}",
+            if case_insensitive { 3 } else { 2 }
+        )),
+        "{out}"
+    );
+    assert!(out.contains(&format!("警告: {}", if case_insensitive { 0 } else { 1 })), "{out}");
 }
 
 /// FR-CLI-01: 引数なしは使い方を表示して終了コード 2。

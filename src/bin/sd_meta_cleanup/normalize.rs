@@ -365,14 +365,24 @@ mod tests {
         let root = temp_dir("dedupe");
         fs::create_dir_all(root.join("webui_img")).unwrap();
         let folder = root.join("webui_img");
+        let uppercase = folder.to_string_lossy().to_uppercase();
+        // 大小文字を区別しないファイルシステムでのみ大文字表記が同じフォルダを指す。
+        // 区別するファイルシステムでは存在しないパス（警告）になるため、期待値を分ける。
+        let case_insensitive = Path::new(&uppercase).is_dir();
         let inputs = vec![
             folder.to_string_lossy().into_owned(),
-            folder.to_string_lossy().to_uppercase(),
+            uppercase,
             format!("{}{}", folder.to_string_lossy(), SEP),
         ];
         let result = normalize_inputs(&inputs, &Mapping::defaults());
         assert_eq!(result.targets.len(), 1, "{:?}", result.warnings);
-        assert_eq!(result.duplicates, 2);
+        assert_eq!(result.duplicates, if case_insensitive { 2 } else { 1 });
+        assert_eq!(
+            result.warnings.len(),
+            if case_insensitive { 0 } else { 1 },
+            "{:?}",
+            result.warnings
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
