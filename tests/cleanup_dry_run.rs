@@ -235,25 +235,34 @@ fn negative_samples_in_a_target_folder_are_returned() {
     let dir = TempDir::new();
     let webui = dir.path.join("webui_img");
     write_celsys(&webui, "celsys.png");
-    // N-08: 本文に `Steps: 3` があるだけの ImageDescription も負例。
+    // N-07: AI ツール名でも A1111 本文でもない Comment も負例。
     write_png(
         &webui,
         "plain.png",
         &[text_chunk("Comment", "edited in MyPainter 2.0")],
     );
+    // N-08: `Steps: ` を 1 つだけ含む ImageDescription は弱シグナル 1 票に留まり負例。
+    fs::create_dir_all(&webui).unwrap();
+    fs::write(
+        webui.join("steps_desc.jpg"),
+        jpeg_with_exif_tag(0x010e, 2, b"A staircase with Steps: 3\0"),
+    )
+    .unwrap();
 
     let output = run_dry(&[&webui], &[]);
     let out = stdout(&output);
     assert_eq!(exit_code(&output), 0, "{out}{}", stderr(&output));
     assert!(out.contains("対応付け: WebUI（既定名）"), "{out}");
     assert!(
-        out.contains("走査 2 = 残留（正しい仕分け） 0 + 残留（判定材料なし） 0 + 戻し（None） 2 + 戻し（誤配置） 0 + 衝突スキップ 0 + エラー 0"),
+        out.contains("走査 3 = 残留（正しい仕分け） 0 + 残留（判定材料なし） 0 + 戻し（None） 3 + 戻し（誤配置） 0 + 衝突スキップ 0 + エラー 0"),
         "{out}"
     );
-    assert!(out.contains("戻し予定: celsys.png（None）"), "{out}");
-    assert!(out.contains("plain.png（None）"), "{out}");
+    assert!(
+        out.contains("戻し予定: celsys.png（None）, plain.png（None）, steps_desc.jpg（None）"),
+        "{out}"
+    );
     assert!(out.contains("フォルダ: 削除予定"), "{out}");
-    assert!(out.contains("戻し予定総数: 2"), "{out}");
+    assert!(out.contains("戻し予定総数: 3"), "{out}");
     assert!(out.contains("削除予定フォルダ数: 1"), "{out}");
 }
 
