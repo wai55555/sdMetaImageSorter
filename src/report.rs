@@ -7,7 +7,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::classifier::TargetType;
+use sd_meta_tools::classifier::TargetType;
 
 /// 1 ファイルの処理結果。
 #[derive(Clone, Debug, Eq, PartialEq)]

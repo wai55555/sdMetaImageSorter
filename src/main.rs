@@ -6,6 +6,11 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+// §7.1: 分類と移動は共通モジュール（lib クレート）から両バイナリが参照する。
+use sd_meta_tools::classifier::{ClassifierSink, TargetType};
+use sd_meta_tools::common::is_supported_image_path;
+use sd_meta_tools::transfer::{transfer_no_replace, Transfer};
+
 const LEGACY_WEBUI_OUTPUT_DIR_NAME: &str = "webui_image";
 
 #[derive(Parser)]
@@ -38,11 +43,9 @@ struct Args {
     copy: bool,
 }
 
-mod classifier;
 mod collect;
 mod report;
 
-use classifier::{ClassifierSink, TargetType};
 use collect::Collector;
 use report::{ProcessResult, Report};
 
@@ -142,15 +145,6 @@ fn validate_output_folder_names(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn is_supported_image_path(path: &Path) -> bool {
-    path.extension().is_some_and(|extension| {
-        let extension = extension.to_string_lossy();
-        ["png", "jpg", "jpeg", "webp", "avif"]
-            .iter()
-            .any(|supported| extension.eq_ignore_ascii_case(supported))
-    })
-}
-
 /// 同じ整理先フォルダへの `create_dir_all` を 1 回に集約する。
 #[derive(Default)]
 struct DirectoryCache {
@@ -239,67 +233,6 @@ fn process_image(
         // REQ-TRN-02: 仕分けは完了したが元ファイルが残った（安全側）。警告として別集計。
         Transfer::SourceRemains(warning) => Ok(ProcessResult::SortedWithWarning(target, warning)),
     }
-}
-
-/// 転送の結果。`DestinationExists` は dest を変更していない（既存ファイルを守る）。
-#[derive(Debug, Eq, PartialEq)]
-pub enum Transfer {
-    Done,
-    DestinationExists,
-    /// dest への転送は完了したが、元ファイルを削除できなかった（REQ-TRN-02）。
-    SourceRemains(String),
-}
-
-// Hard links provide an atomic no-replace move on the same filesystem. If unavailable,
-// create_new reserves the destination before copying; never truncate an existing file.
-fn transfer_no_replace(source: &Path, dest: &Path, copy: bool) -> Result<Transfer, String> {
-    let metadata = fs::symlink_metadata(source).map_err(|e| format!("Source metadata failed: {}", e))?;
-    if !metadata.file_type().is_file() {
-        return Err("Source is not a regular file".to_string());
-    }
-    if !copy {
-        match fs::hard_link(source, dest) {
-            Ok(()) => {
-                return match fs::remove_file(source) {
-                    Ok(()) => Ok(Transfer::Done),
-                    Err(e) => Ok(Transfer::SourceRemains(format!(
-                        "Source removal failed after linking: {}",
-                        e
-                    ))),
-                };
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                return Ok(Transfer::DestinationExists)
-            }
-            Err(_) => {} // Cross-device or unsupported: use an exclusive copy.
-        }
-    }
-    let mut input = fs::File::open(source).map_err(|e| format!("Open source failed: {}", e))?;
-    let mut output = match fs::OpenOptions::new().write(true).create_new(true).open(dest) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            return Ok(Transfer::DestinationExists)
-        }
-        Err(e) => return Err(format!("Create destination failed: {}", e)),
-    };
-    if let Err(e) = std::io::copy(&mut input, &mut output) {
-        drop(output);
-        return match fs::remove_file(dest) {
-            Ok(()) => Err(format!("Copy failed: {}", e)),
-            Err(cleanup) => Err(format!("Copy failed: {}; cannot remove incomplete destination: {}", e, cleanup)),
-        };
-    }
-    drop(output);
-    if !copy {
-        return match fs::remove_file(source) {
-            Ok(()) => Ok(Transfer::Done),
-            Err(e) => Ok(Transfer::SourceRemains(format!(
-                "Source removal failed after copying: {}",
-                e
-            ))),
-        };
-    }
-    Ok(Transfer::Done)
 }
 
 #[cfg(test)]
