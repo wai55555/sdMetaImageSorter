@@ -264,6 +264,11 @@ pub fn simulate(
                     Verdict::ReturnMisplaced => reports[index].counts.return_misplaced -= 1,
                     _ => {}
                 }
+                // 衝突したものは戻さないので、戻し予定の一覧からも外す（相 2 中止時と同じ扱い）。
+                let entry = (file.name.clone(), file.verdict == Verdict::ReturnMisplaced);
+                if let Some(position) = reports[index].returns.iter().position(|item| *item == entry) {
+                    reports[index].returns.remove(position);
+                }
                 reports[index].collisions.push(format!(
                     "{}（戻し先に同名のエントリがあるため残します）",
                     file.name

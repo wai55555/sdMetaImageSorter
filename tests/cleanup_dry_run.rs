@@ -139,6 +139,11 @@ fn folder_block<'a>(out: &'a str, folder_name: &str) -> &'a str {
                 .next()
                 .is_some_and(|line| line.trim_end().ends_with(folder_name))
         })
+        // 末尾のフォルダのブロックは全体サマリまで含むため、区切り線で切る。
+        .map(|block| match block.find("\n----") {
+            Some(index) => &block[..index],
+            None => block,
+        })
         .unwrap_or_else(|| panic!("folder block `{folder_name}` not found in:\n{out}"))
 }
 
@@ -353,6 +358,7 @@ fn collisions_are_predicted_case_insensitively_including_folders() {
 
     let output = run_dry(&[&webui], &[]);
     let out = stdout(&output);
+    let block = folder_block(&out, "webui_img");
     assert_eq!(exit_code(&output), 1, "{out}{}", stderr(&output));
     assert!(
         out.contains("走査 2 = 残留（正しい仕分け） 0 + 残留（判定材料なし） 0 + 戻し（None） 0 + 戻し（誤配置） 0 + 衝突スキップ 2 + エラー 0"),
@@ -360,6 +366,8 @@ fn collisions_are_predicted_case_insensitively_including_folders() {
     );
     assert!(out.contains("a.png（戻し先に同名のエントリがあるため残します）"), "{out}");
     assert!(out.contains("nested.png（戻し先に同名のエントリがあるため残します）"), "{out}");
+    // 衝突したファイルは「戻し予定」に並べない（件数と一覧の不整合を作らない）。
+    assert!(!block.contains("戻し予定"), "{out}");
     // 衝突で残るためフォルダは削除されない。
     assert!(out.contains("フォルダ: 存続予定（残留のため削除しない）"), "{out}");
 }
@@ -382,6 +390,8 @@ fn second_folder_with_the_same_name_collides() {
     assert!(comfy_block.contains("戻し予定: same.png（None）"), "{out}");
     assert!(!comfy_block.contains("衝突予測"), "{out}");
     assert!(webui_block.contains("衝突予測: same.png"), "{out}");
+    // 2 件目は戻さないので「戻し予定」には出さない。
+    assert!(!webui_block.contains("戻し予定"), "{out}");
     assert!(out.contains("削除予定フォルダ数: 1"), "{out}");
     assert!(out.contains("存続予定フォルダ数: 1"), "{out}");
 }
