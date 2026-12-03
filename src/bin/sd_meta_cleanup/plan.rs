@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use sd_meta_tools::common::is_supported_image_path;
 
 use crate::args::Category;
-use crate::fsx::{is_reparse_point, metadata_is_reparse};
+use crate::fsx::is_reparse_point;
 use crate::normalize::{path_key, Target};
 use crate::scan::{EntryKind, Snapshot, Verdict};
 
@@ -455,15 +455,19 @@ fn ensure_virtual(
 }
 
 /// 相 2 開始時の実読込。個別エントリの失敗は読込全体の失敗とみなす（§7.2 共通規則）。
+///
+/// この集合は戻し先の占有（同名があるか）を調べるためだけに使う。エントリごとの
+/// 属性取得（`symlink_metadata`）は行わず、ディレクトリ列挙が持つ型情報から種別を決める
+/// （戻し先が巨大な写真ルートでも、エントリ数分の余計な呼び出しをしない）。
 fn read_entries(path: &Path) -> Option<BTreeMap<String, EntryKind>> {
     let reader = fs::read_dir(path).ok()?;
     let mut entries = BTreeMap::new();
     for entry in reader {
         let entry = entry.ok()?;
-        let metadata = fs::symlink_metadata(entry.path()).ok()?;
-        let kind = if metadata_is_reparse(&metadata) {
+        let file_type = entry.file_type().ok()?;
+        let kind = if file_type.is_symlink() {
             EntryKind::Link
-        } else if metadata.is_dir() {
+        } else if file_type.is_dir() {
             EntryKind::Directory
         } else if is_supported_image_path(&entry.path()) {
             EntryKind::ImageFile
