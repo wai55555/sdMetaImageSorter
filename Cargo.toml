@@ -7,6 +7,11 @@ edition = "2021"
 name = "sd_meta_sorter"
 path = "src/main.rs"
 
+# §7.1: 同じ lib クレート（分類・移動）を参照する第 2 バイナリ。
+[[bin]]
+name = "sd_meta_cleanup"
+path = "src/bin/sd_meta_cleanup/main.rs"
+
 [dependencies]
 clap = { version = "4.4", features = ["derive"] }
 rayon = "1.8"
