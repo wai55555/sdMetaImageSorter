@@ -3,14 +3,15 @@
 //! 仕分け済みフォルダを入力として受け取り、sorter v2 と同じ分類で再判定し、
 //! 誤検知（分類なし）と誤配置（フォルダと分類の不一致）だけを親フォルダへ戻す。
 //!
-//! Phase 1 の実装範囲（§11.1）:
+//! 実装範囲（§11.1 Phase 1〜2）:
 //! - 引数処理と入力正規化（FR-TGT 群、FR-MAP-01〜04・06）
-//! - 相 1 の判定スナップショットと、相 2・相 3 の dry-run シミュレーション
-//! - `--dry-run` の報告（FR-RPT-01〜03）
-//! 実移動・実削除（Phase 2）はまだ有効化していない。
+//! - 相 1 の判定スナップショット
+//! - 相 2（親フォルダへの移動）と相 3（空になったフォルダの削除）（FR-MOV 群）
+//! - `--dry-run` は同じ順序・判定で報告だけを行う（FR-CLI-02）
 
 mod args;
 mod console;
+mod execute;
 mod fsx;
 mod normalize;
 mod plan;
@@ -51,15 +52,6 @@ fn run() -> i32 {
         }
     };
 
-    if !args.dry_run {
-        // Phase 1 では実移動・実削除を有効化しない（Phase 2 の作業）。
-        // 何も動かさずに「移動した」と誤解されないよう、明示的に拒否する。
-        eprintln!(
-            "[ERROR] 本実行（ファイル移動・フォルダ削除）は Phase 2 で有効化します。現時点では --dry-run のみ動作します。"
-        );
-        return 2;
-    }
-
     let normalized = normalize::normalize_inputs(&args.inputs, &mapping);
     for warning in &normalized.warnings {
         eprintln!("[WARN] {}", warning);
@@ -78,19 +70,33 @@ fn run() -> i32 {
         .map(|target| scan::snapshot(&target.path, target.category))
         .collect();
 
-    // 相 2・相 3: dry-run シミュレーション（実移動・実削除はしない）。
-    let simulation = plan::simulate(
-        &targets,
-        &snapshots,
-        args.keep_empty_folders,
-        normalized.duplicates,
-    );
+    // 相 2・相 3: dry-run はシミュレーション、本実行は実移動・実削除。
+    let mode = if args.dry_run {
+        report::Mode::DryRun
+    } else {
+        report::Mode::Real
+    };
+    let simulation = if args.dry_run {
+        plan::simulate(
+            &targets,
+            &snapshots,
+            args.keep_empty_folders,
+            normalized.duplicates,
+        )
+    } else {
+        execute::execute(
+            &targets,
+            &snapshots,
+            args.keep_empty_folders,
+            normalized.duplicates,
+        )
+    };
 
-    report::print_header(true);
+    report::print_header(mode);
     for &index in &simulation.order {
-        report::print_folder(&simulation.folders[index]);
+        report::print_folder(&simulation.folders[index], mode);
     }
-    report::print_summary(&simulation, &targets, &normalized.warnings);
+    report::print_summary(&simulation, &targets, &normalized.warnings, mode);
 
     let code = report::exit_code(&simulation);
     // FR-RPT-04: 処理を行った実行（対象 1 件以上）の終了時のみ、端末なら 1 回待つ。

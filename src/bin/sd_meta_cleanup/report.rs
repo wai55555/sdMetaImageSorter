@@ -1,23 +1,50 @@
-//! dry-run の報告（FR-RPT-01〜04、§7.3）。
+//! 報告（FR-RPT-01〜04、§7.3）。
 //!
-//! ラベルは §7.2 相 3 の dry-run 仕様に合わせ「予定」を付けて出す。Phase 1 では
-//! 実移動・実削除を行わないため、本実行用のラベル（削除済み等）はまだ出さない。
+//! dry-run は「予定」、本実行は「済み」のラベルで同じ内容を出す。判定不能・中止・
+//! 削除失敗のラベルは §7.2／FR-RPT-01 が指定する文言に揃える。
 
-use crate::plan::{Breakdown, Counts, DeleteOutcome, FolderReport, Simulation};
 use crate::normalize::Target;
+use crate::plan::{Breakdown, Counts, DeleteOutcome, FolderReport, Simulation};
+
+/// 報告の種類。ラベルの「予定／済み」だけが変わる。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Mode {
+    DryRun,
+    Real,
+}
+
+impl Mode {
+    fn is_dry_run(self) -> bool {
+        self == Mode::DryRun
+    }
+
+    /// 「予定」を付けるかどうかで語を切り替える。
+    fn planned(self, planned: &'static str, done: &'static str) -> &'static str {
+        if self.is_dry_run() {
+            planned
+        } else {
+            done
+        }
+    }
+}
 
 /// 実行の見出し。
-pub fn print_header(dry_run: bool) {
+pub fn print_header(mode: Mode) {
     println!("==================================================");
     println!("sd_meta_cleanup {}", env!("CARGO_PKG_VERSION"));
-    if dry_run {
-        println!("--dry-run: 判定と報告のみを行います（ファイル移動・フォルダ削除はしません）");
+    match mode {
+        Mode::DryRun => {
+            println!("--dry-run: 判定と報告のみを行います（ファイル移動・フォルダ削除はしません）")
+        }
+        Mode::Real => {
+            println!("本実行: 誤検知を親フォルダへ戻し、空になったフォルダを削除します")
+        }
     }
     println!("==================================================");
 }
 
 /// フォルダ 1 件分の報告（FR-RPT-01・FR-RPT-02）。
-pub fn print_folder(report: &FolderReport) {
+pub fn print_folder(report: &FolderReport, mode: Mode) {
     println!();
     println!("[フォルダ] {}", report.path.display());
     match (report.category, report.origin) {
@@ -55,10 +82,18 @@ pub fn print_folder(report: &FolderReport) {
                 }
             })
             .collect();
-        println!("  戻し予定: {}", listed.join(", "));
+        println!(
+            "  {}: {}",
+            mode.planned("戻し予定", "戻し済み"),
+            listed.join(", ")
+        );
     }
     for collision in &report.collisions {
-        println!("  衝突予測: {}", collision);
+        println!(
+            "  {}: {}",
+            mode.planned("衝突予測", "衝突スキップ"),
+            collision
+        );
     }
     for error in &report.errors {
         println!("  エラー: {}", error);
@@ -74,33 +109,70 @@ pub fn print_folder(report: &FolderReport) {
             println!("  残留内訳: {}", breakdown_line(report.breakdown.as_ref()));
             println!("  戻し中止の理由: {}", reason);
         }
-        DeleteOutcome::DeletePlanned => println!("  フォルダ: 削除予定"),
-        DeleteOutcome::DeletePlannedAlreadyEmpty => {
-            println!("  フォルダ: 削除予定（空のため削除。処理対象ファイルなし）");
+        DeleteOutcome::Deleted { already_empty } => {
+            let label = mode.planned("削除予定", "削除済み");
+            if *already_empty {
+                println!("  フォルダ: {}（空のため削除。処理対象ファイルなし）", label);
+            } else {
+                println!("  フォルダ: {}", label);
+            }
         }
-        DeleteOutcome::KeptByOption => {
-            println!("  フォルダ: 存続予定（保持オプション --keep-empty-folders により削除しない）");
+        DeleteOutcome::KeptByOption { already_empty } => {
+            // 処理前から空だった場合は、削除済みの場合と同じく区別して分かるようにする。
+            let note = if *already_empty {
+                "。処理前から空"
+            } else {
+                ""
+            };
+            println!(
+                "  フォルダ: {}（保持オプション --keep-empty-folders により削除しない{}）",
+                mode.planned("存続予定", "存続"),
+                note
+            );
             println!("  残留内訳: {}", breakdown_line(report.breakdown.as_ref()));
         }
         DeleteOutcome::KeptResidual => {
-            println!("  フォルダ: 存続予定（残留のため削除しない）");
+            println!(
+                "  フォルダ: {}（残留のため削除しない）",
+                mode.planned("存続予定", "存続")
+            );
             println!("  残留内訳: {}", breakdown_line(report.breakdown.as_ref()));
+        }
+        DeleteOutcome::ReloadFailed(reason) => {
+            println!("  フォルダ: 存続（再読込失敗のため削除判定不能）");
+            println!("  残留内訳: 不明");
+            println!("  再読込失敗の理由: {}", reason);
+        }
+        DeleteOutcome::LinkDetectedInPhase3(reason) => {
+            println!("  フォルダ: 存続（再判定でリンク検出のため削除中止、フォルダ単位エラー）");
+            println!("  残留内訳: 不明");
+            println!("  再判定の理由: {}", reason);
+        }
+        DeleteOutcome::AttributeFailedInPhase3(reason) => {
+            println!("  フォルダ: 存続（再判定の属性取得失敗のため削除中止、フォルダ単位エラー）");
+            println!("  残留内訳: 不明");
+            println!("  再判定の理由: {}", reason);
+        }
+        DeleteOutcome::DeleteFailed(reason) => {
+            println!("  フォルダ: 削除失敗（フォルダ単位エラー）");
+            println!("  残留内訳: {}", breakdown_line(report.breakdown.as_ref()));
+            println!("  削除失敗の理由: {}", reason);
         }
     }
 }
 
 /// 全体サマリ（FR-RPT-03）。
-pub fn print_summary(simulation: &Simulation, targets: &[Target], warnings: &[String]) {
+pub fn print_summary(
+    simulation: &Simulation,
+    targets: &[Target],
+    warnings: &[String],
+    mode: Mode,
+) {
     let total = simulation.folders.len();
     let deleted = simulation
         .folders
         .iter()
-        .filter(|folder| {
-            matches!(
-                folder.outcome,
-                DeleteOutcome::DeletePlanned | DeleteOutcome::DeletePlannedAlreadyEmpty
-            )
-        })
+        .filter(|folder| folder.outcome.deleted())
         .count();
     let remained = total - deleted;
     let scanned: usize = simulation
@@ -125,11 +197,18 @@ pub fn print_summary(simulation: &Simulation, targets: &[Target], warnings: &[St
 
     println!();
     println!("--------------------------------------------------");
-    println!("[全体サマリ] --dry-run（予定形のラベルで表示します）");
+    if mode.is_dry_run() {
+        println!("[全体サマリ] --dry-run（予定形のラベルで表示します）");
+    } else {
+        println!("[全体サマリ]");
+    }
     println!("対象フォルダ数: {}", total);
     println!("対応付けできないフォルダ: {}", unmapped.len());
     for target in &unmapped {
-        println!("  - {}（末尾 _img / _image のみ。None のみ戻します）", target.path.display());
+        println!(
+            "  - {}（末尾 _img / _image のみ。None のみ戻します）",
+            target.path.display()
+        );
     }
     if unknown_scanned == 0 {
         println!("処理ファイル総数: {}", scanned);
@@ -139,9 +218,21 @@ pub fn print_summary(simulation: &Simulation, targets: &[Target], warnings: &[St
             scanned, unknown_scanned
         );
     }
-    println!("戻し予定総数: {}", returns);
-    println!("削除予定フォルダ数: {}", deleted);
-    println!("存続予定フォルダ数: {}", remained);
+    println!(
+        "{}: {}",
+        mode.planned("戻し予定総数", "戻し総数"),
+        returns
+    );
+    println!(
+        "{}: {}",
+        mode.planned("削除予定フォルダ数", "削除フォルダ数"),
+        deleted
+    );
+    println!(
+        "{}: {}",
+        mode.planned("存続予定フォルダ数", "残ったフォルダ数"),
+        remained
+    );
     if simulation.duplicates > 0 {
         println!("重複入力として除去: {}", simulation.duplicates);
     }
@@ -157,10 +248,7 @@ pub fn exit_code(simulation: &Simulation) -> i32 {
     let failed = simulation.folders.iter().any(|folder| {
         folder.counts.collision > 0
             || folder.counts.error > 0
-            || matches!(
-                folder.outcome,
-                DeleteOutcome::ReadFailed | DeleteOutcome::AbortedInPhase2(_)
-            )
+            || folder.outcome.is_folder_error()
     });
     if failed {
         1

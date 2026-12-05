@@ -4,6 +4,7 @@
 //! 分類は sorter 本体と同じ `ClassifierSink` / `decide()` と fast_meta をそのまま使う
 //! （§0-2）。ここで分類条件を書き直してはならない。
 
+use std::ffi::OsString;
 use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -53,10 +54,12 @@ impl Verdict {
 /// 対象拡張子の通常ファイル 1 件。
 #[derive(Clone, Debug)]
 pub struct FileJudgement {
+    /// 戻し先の名前を変えないための元の OS 文字列（`name` は表示用の可逆でない変換）。
+    pub file_name: OsString,
     pub name: String,
     pub lower: String,
-    /// 相 1 のサイズと更新時刻（FR-MOV-02 の移動直前再検証で使う。Phase 2 で参照する）。
-    #[cfg_attr(not(test), allow(dead_code))]
+    pub path: PathBuf,
+    /// 相 1 のサイズと更新時刻（FR-MOV-02 の移動直前再検証で使う）。
     pub stamp: Option<FileStamp>,
     pub verdict: Verdict,
 }
@@ -93,12 +96,13 @@ pub fn snapshot(folder: &Path, category: Option<Category>) -> Result<Snapshot, S
     let reader =
         fs::read_dir(folder).map_err(|error| format!("直下の読込に失敗: {}", error))?;
 
-    let mut candidates: Vec<(String, PathBuf, FileStamp)> = Vec::new();
+    let mut candidates: Vec<(OsString, String, PathBuf, FileStamp)> = Vec::new();
     for entry in reader {
         // §7.2 共通規則: 個別エントリの取得失敗はその読込全体の失敗とみなす。
         let entry = entry.map_err(|error| format!("直下のエントリ取得に失敗: {}", error))?;
         let path = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy().into_owned();
         let metadata = fs::symlink_metadata(&path)
             .map_err(|error| format!("属性取得に失敗（{}）: {}", name, error))?;
 
@@ -120,10 +124,12 @@ pub fn snapshot(folder: &Path, category: Option<Category>) -> Result<Snapshot, S
         }
         // サイズ・更新時刻が取れないファイルだけをファイル単位エラーにする（フォルダ単位にしない）。
         match FileStamp::from_metadata(&metadata) {
-            Ok(stamp) => candidates.push((name, path, stamp)),
+            Ok(stamp) => candidates.push((file_name, name, path, stamp)),
             Err(error) => snapshot.files.push(FileJudgement {
                 lower: name.to_lowercase(),
+                file_name,
                 name,
+                path,
                 stamp: None,
                 verdict: Verdict::Error(format!("サイズ・更新時刻の取得に失敗: {}", error)),
             }),
@@ -134,7 +140,7 @@ pub fn snapshot(folder: &Path, category: Option<Category>) -> Result<Snapshot, S
     // files の並びは候補の積み上げ順のまま決定的になる（表示順は plan 側で名前順に固定する）。
     let judged: Vec<FileJudgement> = candidates
         .into_par_iter()
-        .map(|(name, path, stamp)| {
+        .map(|(file_name, name, path, stamp)| {
             let verdict = match decide_file(&path) {
                 Err(reason) => Verdict::Error(reason),
                 Ok(None) => Verdict::ReturnNone,
@@ -148,7 +154,9 @@ pub fn snapshot(folder: &Path, category: Option<Category>) -> Result<Snapshot, S
             };
             FileJudgement {
                 lower: name.to_lowercase(),
+                file_name,
                 name,
+                path,
                 stamp: Some(stamp),
                 verdict,
             }

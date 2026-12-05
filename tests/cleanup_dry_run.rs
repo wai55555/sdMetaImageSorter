@@ -594,8 +594,9 @@ fn keep_empty_folders_keeps_both_the_child_and_the_parent() {
     );
     let out = stdout(&output);
     assert_eq!(exit_code(&output), 0, "{out}{}", stderr(&output));
+    // 処理前から空だったことが分かる形で存続する。
     assert!(
-        out.contains("フォルダ: 存続予定（保持オプション --keep-empty-folders により削除しない）"),
+        out.contains("フォルダ: 存続予定（保持オプション --keep-empty-folders により削除しない。処理前から空）"),
         "{out}"
     );
     assert!(!out.contains("フォルダ: 削除予定"), "{out}");
@@ -809,18 +810,4 @@ fn unreadable_file_is_an_error_and_is_not_returned() {
     );
     assert!(out.contains("エラー: empty.png（"), "{out}");
     assert!(!out.contains("戻し予定: empty.png"), "{out}");
-}
-
-/// Phase 1: 本実行（移動・削除）はまだ有効化していない。何も変えずに終了コード 2。
-#[test]
-fn real_run_is_not_enabled_in_phase_one() {
-    let dir = TempDir::new();
-    let webui = dir.path.join("webui_img");
-    write_celsys(&webui, "celsys.png");
-    let before = tree(&dir.path);
-
-    let output = run(&[&webui.to_string_lossy()]);
-    assert_eq!(exit_code(&output), 2, "{}", stdout(&output));
-    assert!(stderr(&output).contains("Phase 2"), "{}", stderr(&output));
-    assert_eq!(before, tree(&dir.path));
 }
