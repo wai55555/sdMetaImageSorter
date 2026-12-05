@@ -147,6 +147,18 @@ fn tree(root: &Path) -> Vec<String> {
     entries
 }
 
+/// Windows でジャンクションを作る（管理者権限は不要）。作れない環境では false。
+#[cfg(windows)]
+fn make_junction(link: &Path, target: &Path) -> bool {
+    Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
 /// Windows でフォルダ直下の列挙を拒否（icacls (RD)）する。設定できない環境では false。
 #[cfg(windows)]
 fn deny_listing(path: &Path) -> bool {
@@ -604,4 +616,116 @@ fn returned_files_keep_names_that_are_not_valid_unicode() {
     assert!(dir.path.join(&name).exists(), "the original name must be kept");
     let replaced = dir.path.join(format!("broken{}.png", '\u{FFFD}'));
     assert!(!replaced.exists(), "must not rename to the lossy name");
+}
+
+/// FR-TGT-06: ジャンクションのフォルダは処理せず警告し、中身にも削除にも触れない。
+#[cfg(windows)]
+#[test]
+fn a_junction_input_is_warned_about_and_left_alone() {
+    let dir = TempDir::new();
+    let real = dir.path.join("real_img");
+    write_celsys(&real, "a.png");
+    let link = dir.path.join("link_img");
+    if !make_junction(&link, &real) {
+        eprintln!("skipped: cannot create a junction on this environment");
+        return;
+    }
+
+    let output = run(&[&link], &[]);
+    let out = stdout(&output);
+    // 処理対象が 0 件になるため実行せず終了コード 2（キー待ちもしない）。
+    assert_eq!(exit_code(&output), 2, "{out}{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("リンク／ジャンクションのため処理しません"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(real.join("a.png").is_file(), "the target content must stay");
+    assert!(!dir.path.join("a.png").exists());
+    // ジャンクション自体が残っていること（同名の通常フォルダに置き換わっていないこと）。
+    assert!(is_junction(&link), "the junction itself must not be removed");
+}
+
+/// 戻し先（親）がジャンクションの場合は戻しを中止し、dry-run と本実行で一致する。
+#[cfg(windows)]
+#[test]
+fn a_folder_under_a_junction_parent_aborts_in_both_modes() {
+    let dir = TempDir::new();
+    let real = dir.path.join("real_dir");
+    let folder = real.join("parent_img");
+    write_celsys(&folder, "a.png");
+    let link = dir.path.join("link_dir");
+    if !make_junction(&link, &real) {
+        eprintln!("skipped: cannot create a junction on this environment");
+        return;
+    }
+    let target = link.join("parent_img");
+
+    let dry = run(&[&target], &["--dry-run"]);
+    let real_run = run(&[&target], &[]);
+    for (label, output) in [("dry-run", &dry), ("real", &real_run)] {
+        let out = stdout(output);
+        assert_eq!(exit_code(output), 1, "{label}: {out}{}", stderr(output));
+        assert!(
+            out.contains("フォルダ: 存続（相 2 で戻し中止）"),
+            "{label}: {out}"
+        );
+        assert!(
+            out.contains("戻し先がリンク／リパースポイント"),
+            "{label}: {out}"
+        );
+    }
+    // 表示行の集合が両モードで一致する（「予定」と「済み」の語だけを吸収して比較する）。
+    assert_eq!(
+        normalize_mode_words(&stdout(&dry)),
+        normalize_mode_words(&stdout(&real_run)),
+        "dry-run and the real run must report the same lines"
+    );
+    // 戻していない・削除していない。ジャンクション親も残っている。
+    assert!(folder.join("a.png").is_file());
+    assert!(!real.join("a.png").exists());
+    assert!(folder.is_dir());
+    assert!(is_junction(&link), "the junction parent must stay a junction");
+}
+
+/// 非 Windows ではジャンクションのテストが対象外であることを、テスト一覧で分かるようにする。
+#[cfg(not(windows))]
+#[test]
+fn junction_coverage_is_out_of_scope_outside_windows() {}
+
+/// パスがジャンクション（リパースポイント）のままかを属性で確認する。
+#[cfg(windows)]
+fn is_junction(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    fs::symlink_metadata(path)
+        .map(|metadata| metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+        .unwrap_or(false)
+}
+
+/// dry-run と本実行で異なる語（「予定」と「済み」）を吸収し、他の表示行を比較できる形にする。
+#[cfg(windows)]
+fn normalize_mode_words(out: &str) -> String {
+    let mut normalized = out.to_string();
+    for (from, to) in [
+        (
+            "--dry-run: 判定と報告のみを行います（ファイル移動・フォルダ削除はしません）",
+            "本実行: 誤検知を親フォルダへ戻し、空になったフォルダを削除します",
+        ),
+        (
+            "[全体サマリ] --dry-run（予定形のラベルで表示します）",
+            "[全体サマリ]",
+        ),
+        ("戻し予定総数", "戻し予定総数"),
+        ("戻し総数", "戻し予定総数"),
+        ("削除フォルダ数", "削除予定フォルダ数"),
+        ("残ったフォルダ数", "存続予定フォルダ数"),
+        ("戻し済み:", "戻し予定:"),
+        ("衝突スキップ:", "衝突予測:"),
+        ("フォルダ: 削除済み", "フォルダ: 削除予定"),
+        ("フォルダ: 存続（", "フォルダ: 存続予定（"),
+    ] {
+        normalized = normalized.replace(from, to);
+    }
+    normalized
 }
