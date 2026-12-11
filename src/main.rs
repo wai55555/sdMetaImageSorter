@@ -8,13 +8,12 @@ use std::sync::Mutex;
 
 // §7.1: 分類と移動は共通モジュール（lib クレート）から両バイナリが参照する。
 use sd_meta_tools::classifier::{ClassifierSink, TargetType};
-use sd_meta_tools::common::is_supported_image_path;
 use sd_meta_tools::transfer::{transfer_no_replace, Transfer};
 
 const LEGACY_WEBUI_OUTPUT_DIR_NAME: &str = "webui_image";
 
 #[derive(Parser)]
-#[command(name = "sd_meta_sorter", version = "2.2.0")]
+#[command(name = "sd_meta_sorter", version = "3.0.0")]
 struct Args {
     #[arg(required = true)]
     inputs: Vec<String>,
@@ -44,6 +43,7 @@ struct Args {
 }
 
 mod collect;
+mod media;
 mod report;
 
 use collect::Collector;
@@ -77,7 +77,7 @@ fn main() {
 
     let (target_files, duplicates) = collector.finish();
     let total = target_files.len();
-    println!("Found {} images. Processing...", total);
+    println!("Found {} files. Processing...", total);
 
     let report = Report {
         input_errors: collector.input_errors,
@@ -91,11 +91,11 @@ fn main() {
 
     let created_dirs = DirectoryCache::default();
     let unavailable_reported: Mutex<HashSet<PathBuf>> = Mutex::new(HashSet::new());
-    target_files.par_iter().for_each(|file_path| {
-        match process_image(file_path, &args, &created_dirs, &unavailable_reported) {
-            Ok(result) => report.record(&result),
+    target_files.par_iter().for_each(|file| {
+        match process_media(file, &args, &created_dirs, &unavailable_reported) {
+            Ok((result, incomplete)) => report.record(&result, incomplete),
             Err(error) => {
-                eprintln!("[ERROR] {:?}: {}", file_path, error);
+                eprintln!("[ERROR] {:?}: {}", file.real, error);
                 report.record_error();
             }
         }
@@ -142,6 +142,32 @@ fn validate_output_folder_names(args: &Args) -> Result<(), String> {
             }
         }
     }
+
+    // 派生名（5 分類 × 3 種別 = 15 名）の相互相異と、旧名との衝突を開始前に検証する。
+    let derived: Vec<(String, &str, media::MediaKind)> = names
+        .iter()
+        .flat_map(|(label, base)| {
+            media::MediaKind::all()
+                .into_iter()
+                .map(move |kind| (media::derive_folder_name(base, kind), *label, kind))
+        })
+        .collect();
+    for (index, (name, label, kind)) in derived.iter().enumerate() {
+        if name.eq_ignore_ascii_case(LEGACY_WEBUI_OUTPUT_DIR_NAME) {
+            return Err(format!(
+                "{} ({:?}) derived folder name `{}` collides with the legacy output folder name",
+                label, kind, name
+            ));
+        }
+        for (other_name, other_label, other_kind) in derived.iter().skip(index + 1) {
+            if name.eq_ignore_ascii_case(other_name) {
+                return Err(format!(
+                    "derived folder names collide: {} ({:?}) and {} ({:?}) are both `{}`",
+                    label, kind, other_label, other_kind, name
+                ));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -170,47 +196,84 @@ pub(crate) fn legacy_target_name<'a>(name: &str, args: &'a Args) -> Option<&'a s
     }
 }
 
-pub(crate) fn is_current_output_name(name: &str, args: &Args) -> bool {
-    name.eq_ignore_ascii_case(&args.comfy_dir_name) ||
-    name.eq_ignore_ascii_case(&args.webui_dir_name) ||
-    name.eq_ignore_ascii_case(&args.novelai_dir_name) ||
-    name.eq_ignore_ascii_case(&args.swarm_dir_name) ||
-    name.eq_ignore_ascii_case(&args.invoke_dir_name)
+/// 仕分け先フォルダ名（5 分類 × 3 種別 = 15 名）。完全一致（大小不問）で除外判定に使う。
+pub(crate) fn output_folder_names(args: &Args) -> Vec<String> {
+    base_folder_names(args)
+        .into_iter()
+        .flat_map(|base| {
+            media::MediaKind::all()
+                .into_iter()
+                .map(move |kind| media::derive_folder_name(base, kind))
+        })
+        .collect()
 }
 
-fn process_image(
-    file_path: &Path,
-    args: &Args,
-    created_dirs: &DirectoryCache,
-    unavailable_reported: &Mutex<HashSet<PathBuf>>,
-) -> Result<ProcessResult, String> {
-    let mut sink = ClassifierSink::default();
-    // 子プロセス時代の隔離性を、ファイル単位の catch_unwind で代替する。
-    let scan_result = catch_unwind(AssertUnwindSafe(|| {
-        fast_meta::scan_file(file_path, &fast_meta::ScanOptions::default(), &mut sink)
-    }))
-    .map_err(|_| "scan panicked".to_string())?;
-    scan_result.map_err(|error| error.to_string())?;
+/// 画像用の 5 名（利用者が指定した既定名／カスタム名）。
+pub(crate) fn base_folder_names(args: &Args) -> [&str; 5] {
+    [
+        &args.comfy_dir_name,
+        &args.webui_dir_name,
+        &args.novelai_dir_name,
+        &args.swarm_dir_name,
+        &args.invoke_dir_name,
+    ]
+}
 
-    let target = sink.decide().unwrap_or(TargetType::None);
-    if target == TargetType::None {
-        return Ok(ProcessResult::SkippedNoMetadata);
-    }
-
-    // 親ディレクトリ取得
-    let parent_dir = file_path.parent().ok_or("Cannot get parent dir")?;
-
-    let folder_name = match target {
+/// 種別ごとの仕分け先フォルダ名。
+pub(crate) fn folder_name_for(args: &Args, target: TargetType, kind: media::MediaKind) -> String {
+    let base = match target {
         TargetType::ComfyUI => &args.comfy_dir_name,
         TargetType::WebUI => &args.webui_dir_name,
         TargetType::NovelAI => &args.novelai_dir_name,
         TargetType::SwarmUI => &args.swarm_dir_name,
         TargetType::InvokeAI => &args.invoke_dir_name,
-        TargetType::None => unreachable!(),
+        TargetType::None => return String::new(),
+    };
+    media::derive_folder_name(base, kind)
+}
+
+/// 出力フォルダ名か（15 名のいずれかに完全一致。末尾一致では判定しない）。
+pub(crate) fn is_current_output_name(name: &str, args: &Args) -> bool {
+    output_folder_names(args)
+        .iter()
+        .any(|output| output.eq_ignore_ascii_case(name))
+}
+
+fn process_media(
+    file: &collect::CollectedFile,
+    args: &Args,
+    created_dirs: &DirectoryCache,
+    unavailable_reported: &Mutex<HashSet<PathBuf>>,
+) -> Result<(ProcessResult, bool), String> {
+    // sorter 本体だけが AV レコードの分類経路を有効化する（cleanup は既定オフのまま）。
+    let mut sink = ClassifierSink::with_av();
+    // 子プロセス時代の隔離性を、ファイル単位の catch_unwind で代替する。
+    let scan_result = catch_unwind(AssertUnwindSafe(|| {
+        fast_meta::scan_file(&file.real, &fast_meta::ScanOptions::default(), &mut sink)
+    }))
+    .map_err(|_| "scan panicked".to_string())?;
+    let outcome = scan_result.map_err(|error| error.to_string())?;
+    let incomplete = outcome.completion == fast_meta::ScanCompletion::Incomplete;
+
+    // 形式が確定しないファイルは仕分けない（分類が立っていても同じ）。
+    let Some(format) = outcome.format else {
+        return Ok((ProcessResult::SkippedNoMetadata, false));
     };
 
+    let target = sink.decide().unwrap_or(TargetType::None);
+    if target == TargetType::None {
+        return Ok((ProcessResult::SkippedNoMetadata, incomplete));
+    }
+
+    // 種別は実形式で決める（.avif かつ Mp4 のときだけ画像）。
+    let kind = media::kind_of_format(format, &file.real);
+    let folder_name = folder_name_for(args, target, kind);
+
+    // 親ディレクトリ取得（リンク経由でも実ファイルの親へ戻す）
+    let parent_dir = file.real.parent().ok_or("Cannot get parent dir")?;
+
     // 親ディレクトリ内にフォルダを作成
-    let dest_dir = parent_dir.join(folder_name);
+    let dest_dir = parent_dir.join(&folder_name);
     if let Err(error) = created_dirs.ensure(&dest_dir) {
         // REQ-TRN-03: 出力フォルダを作成できない場合は「dest 作成不可」として別集計する。
         // 同じ分類先についてのメッセージは 1 回までに抑える。
@@ -221,18 +284,19 @@ fn process_image(
                 dest_dir, error
             );
         }
-        return Ok(ProcessResult::DestUnavailable);
+        return Ok((ProcessResult::DestUnavailable, incomplete));
     }
 
-    let file_name = file_path.file_name().ok_or("Cannot get file name")?;
+    let file_name = file.real.file_name().ok_or("Cannot get file name")?;
     let dest_path = dest_dir.join(file_name);
-    match transfer_no_replace(file_path, &dest_path, args.copy)? {
-        Transfer::Done => Ok(ProcessResult::Sorted(target)),
+    let result = match transfer_no_replace(&file.real, &dest_path, args.copy)? {
+        Transfer::Done => ProcessResult::Sorted(target),
         // REQ-TRN-01: dest 同名衝突は「メタデータ無し」と区別して集計する。
-        Transfer::DestinationExists => Ok(ProcessResult::DestConflict),
+        Transfer::DestinationExists => ProcessResult::DestConflict,
         // REQ-TRN-02: 仕分けは完了したが元ファイルが残った（安全側）。警告として別集計。
-        Transfer::SourceRemains(warning) => Ok(ProcessResult::SortedWithWarning(target, warning)),
-    }
+        Transfer::SourceRemains(warning) => ProcessResult::SortedWithWarning(target, warning),
+    };
+    Ok((result, incomplete))
 }
 
 #[cfg(test)]
@@ -333,7 +397,10 @@ mod tests {
         collector.collect_input(&root);
         let (files, duplicates) = collector.finish();
 
-        assert_eq!(files, vec![root.join("batch/a.png")]);
+        assert_eq!(
+            files.iter().map(|file| file.display.clone()).collect::<Vec<_>>(),
+            vec![root.join("batch/a.png")]
+        );
         assert_eq!(duplicates, 0);
         assert!(!root.join("webui_image").exists());
         assert!(root.join("webui_img/b.png").is_file());

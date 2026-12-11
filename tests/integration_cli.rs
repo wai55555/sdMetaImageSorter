@@ -150,7 +150,7 @@ fn sorts_into_five_custom_folders_and_excludes_them_on_rerun() {
     let rerun = run(&dir.path);
     assert!(rerun.status.success());
     let rerun_stdout = String::from_utf8(rerun.stdout).unwrap();
-    assert!(rerun_stdout.contains("Found 0 images"), "{rerun_stdout}");
+    assert!(rerun_stdout.contains("Found 0 files"), "{rerun_stdout}");
 }
 
 #[test]
@@ -168,7 +168,7 @@ fn migrates_legacy_webui_directory_without_rescanning_it() {
     assert!(dir.path.join("CustomWebui/legacy.png").is_file());
     assert!(!dir.path.join("webui_image").exists());
     let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(stdout.contains("Found 0 images"), "{stdout}");
+    assert!(stdout.contains("Found 0 files"), "{stdout}");
 }
 
 #[test]
@@ -201,7 +201,7 @@ fn novelai_option_long_name_and_legacy_alias_work() {
 }
 
 #[test]
-fn help_and_version_use_the_unified_option_and_2_2_0() {
+fn help_and_version_use_the_unified_option_and_3_0_0() {
     let help = Command::new(env!("CARGO_BIN_EXE_sd_meta_sorter"))
         .arg("--help")
         .output()
@@ -217,7 +217,7 @@ fn help_and_version_use_the_unified_option_and_2_2_0() {
     assert!(version.status.success());
     assert_eq!(
         String::from_utf8(version.stdout).unwrap().trim(),
-        "sd_meta_sorter 2.2.0"
+        "sd_meta_sorter 3.0.0"
     );
 }
 
@@ -501,7 +501,7 @@ fn t27_direct_file_input_is_filtered_like_the_scan() {
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(stdout.contains("Found 0 images"), "{stdout}");
+    assert!(stdout.contains("Found 0 files"), "{stdout}");
     assert!(
         stdout.contains("  -> Excluded (output folder / unsupported): 2"),
         "{stdout}"

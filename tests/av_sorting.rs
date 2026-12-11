@@ -1,0 +1,428 @@
+//! 動画・音声・GIF の仕分け（fast_meta v3 の実形式判定＋種別フォルダ）の統合テスト。
+//!
+//! 各コンテナはテスト内でバイト合成する（実ファイルは使わない）。
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new() -> Self {
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "sd-sorter-av-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn run(args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_sd_meta_sorter"))
+        .args(args)
+        .output()
+        .expect("run sd_meta_sorter")
+}
+
+fn stdout(output: &std::process::Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr(output: &std::process::Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+// ---- MP4（ISOBMFF / mdta） ----
+
+fn atom(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len() + 8);
+    out.extend_from_slice(&((payload.len() + 8) as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn ftyp() -> Vec<u8> {
+    let mut payload = b"isom".to_vec();
+    payload.extend_from_slice(&0u32.to_be_bytes());
+    payload.extend_from_slice(b"isom");
+    atom(b"ftyp", &payload)
+}
+
+fn hdlr(handler_type: &[u8; 4]) -> Vec<u8> {
+    let mut payload = vec![0u8; 4];
+    payload.extend_from_slice(handler_type);
+    payload.extend_from_slice(b"appl");
+    payload.extend_from_slice(&[0u8; 9]);
+    payload.extend_from_slice(b"\0");
+    atom(b"hdlr", &payload)
+}
+
+fn keys_atom(names: &[&str]) -> Vec<u8> {
+    let mut payload = vec![0u8; 4];
+    payload.extend_from_slice(&(names.len() as u32).to_be_bytes());
+    for name in names {
+        let mut entry = vec![0u8; 4];
+        entry.extend_from_slice(b"mdta");
+        entry.extend_from_slice(name.as_bytes());
+        let size = entry.len() as u32;
+        entry[0..4].copy_from_slice(&size.to_be_bytes());
+        payload.extend_from_slice(&entry);
+    }
+    atom(b"keys", &payload)
+}
+
+fn data_atom(value: &[u8]) -> Vec<u8> {
+    // data_type = 1（UTF-8）、国・言語は 0。
+    let mut payload = 1u32.to_be_bytes().to_vec();
+    payload.extend_from_slice(&0u16.to_be_bytes());
+    payload.extend_from_slice(&0u16.to_be_bytes());
+    payload.extend_from_slice(value);
+    atom(b"data", &payload)
+}
+
+fn mdta_item(index: u32, value: &[u8]) -> Vec<u8> {
+    atom(&index.to_be_bytes(), &data_atom(value))
+}
+
+fn mp4_with_mdta(key: &str, value: &str) -> Vec<u8> {
+    let ilst = {
+        let mut payload = mdta_item(1, value.as_bytes());
+        payload.truncate(payload.len());
+        atom(b"ilst", &payload)
+    };
+    let meta = {
+        let mut payload = vec![0u8; 4];
+        payload.extend_from_slice(&hdlr(b"mdta"));
+        payload.extend_from_slice(&keys_atom(&[key]));
+        payload.extend_from_slice(&ilst);
+        atom(b"meta", &payload)
+    };
+    let moov = {
+        let mut payload = hdlr(b"mdir");
+        payload.extend_from_slice(&meta);
+        atom(b"moov", &payload)
+    };
+    let mut file = ftyp();
+    file.extend_from_slice(&moov);
+    file
+}
+
+// ---- WebM（Matroska Tags） ----
+
+fn vint(value: usize) -> Vec<u8> {
+    let mut length = 1;
+    while length < 8 && value >= (1usize << (7 * length)) - 1 {
+        length += 1;
+    }
+    let mut out = vec![0u8; length];
+    let mut rest = value;
+    for index in (0..length).rev() {
+        out[index] = (rest & 0xFF) as u8;
+        rest >>= 8;
+    }
+    out[0] |= 0x80 >> (length - 1);
+    out
+}
+
+fn element(id: &[u8], payload: &[u8]) -> Vec<u8> {
+    let mut out = id.to_vec();
+    out.extend_from_slice(&vint(payload.len()));
+    out.extend_from_slice(payload);
+    out
+}
+
+fn webm_with_tag(name: &str, value: &str) -> Vec<u8> {
+    let ebml_header = {
+        let mut payload = element(&[0x42, 0x82], b"webm");
+        payload.extend_from_slice(&element(&[0x42, 0x87], &[4]));
+        payload.extend_from_slice(&element(&[0x42, 0x85], &[2]));
+        element(&[0x1A, 0x45, 0xDF, 0xA3], &payload)
+    };
+    let simple_tag = {
+        let mut payload = element(&[0x45, 0xA3], name.as_bytes());
+        payload.extend_from_slice(&element(&[0x44, 0x87], value.as_bytes()));
+        element(&[0x67, 0xC8], &payload)
+    };
+    let tag = element(&[0x73, 0x73], &simple_tag);
+    let tags = element(&[0x12, 0x54, 0xC3, 0x67], &tag);
+    let segment = element(&[0x18, 0x53, 0x80, 0x67], &tags);
+    let mut file = ebml_header;
+    file.extend_from_slice(&segment);
+    file
+}
+
+// ---- FLAC（Vorbis comment） ----
+
+fn flac_block(kind: u8, payload: &[u8], is_last: bool) -> Vec<u8> {
+    let flags = if is_last { 0x80 | kind } else { kind };
+    let length = payload.len();
+    let mut out = vec![
+        flags,
+        ((length >> 16) & 0xFF) as u8,
+        ((length >> 8) & 0xFF) as u8,
+        (length & 0xFF) as u8,
+    ];
+    out.extend_from_slice(payload);
+    out
+}
+
+fn flac_with_comments(entries: &[&str]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&(0u32).to_le_bytes()); // vendor 長 0
+    payload.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for entry in entries {
+        payload.extend_from_slice(&(entry.len() as u32).to_le_bytes());
+        payload.extend_from_slice(entry.as_bytes());
+    }
+    let mut file = b"fLaC".to_vec();
+    file.extend_from_slice(&flac_block(0, &[0u8; 34], false));
+    file.extend_from_slice(&flac_block(4, &payload, true));
+    file
+}
+
+// ---- MP3（ID3v2.3 TXXX + MPEG フレーム） ----
+
+fn synchsafe(value: usize) -> [u8; 4] {
+    [
+        ((value >> 21) & 0x7F) as u8,
+        ((value >> 14) & 0x7F) as u8,
+        ((value >> 7) & 0x7F) as u8,
+        (value & 0x7F) as u8,
+    ]
+}
+
+fn mp3_with_txxx(description: &str, value: &str) -> Vec<u8> {
+    let mut payload = vec![3u8];
+    payload.extend_from_slice(description.as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(value.as_bytes());
+    let mut frame = b"TXXX".to_vec();
+    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&[0, 0]);
+    frame.extend_from_slice(&payload);
+
+    let mut file = b"ID3\x03\x00\x00".to_vec();
+    file.extend_from_slice(&synchsafe(frame.len()));
+    file.extend_from_slice(&frame);
+    // MPEG-1 Layer III のフレームヘッダ（検出用）。
+    file.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+    file.extend_from_slice(&[0u8; 64]);
+    file
+}
+
+// ---- WAV（RIFF INFO） ----
+
+fn riff_chunk(id: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut out = id.to_vec();
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(payload);
+    if payload.len() % 2 == 1 {
+        out.push(0);
+    }
+    out
+}
+
+fn wav_with_comment(text: &str) -> Vec<u8> {
+    let info = {
+        let mut payload = b"INFO".to_vec();
+        payload.extend_from_slice(&riff_chunk(b"ICMT", text.as_bytes()));
+        riff_chunk(b"LIST", &payload)
+    };
+    let mut body = b"WAVE".to_vec();
+    body.extend_from_slice(&riff_chunk(b"fmt ", &[0u8; 16]));
+    body.extend_from_slice(&info);
+    body.extend_from_slice(&riff_chunk(b"data", &[]));
+    let mut file = b"RIFF".to_vec();
+    file.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    file.extend_from_slice(&body);
+    file
+}
+
+// ---- GIF（Comment Extension） ----
+
+fn gif_with_comment(text: &str) -> Vec<u8> {
+    let mut file = b"GIF89a".to_vec();
+    file.extend_from_slice(&1u16.to_le_bytes());
+    file.extend_from_slice(&1u16.to_le_bytes());
+    file.extend_from_slice(&[0x80, 0, 0]);
+    file.extend_from_slice(&[0, 0, 0, 255, 255, 255]);
+    file.extend_from_slice(&[0x21, 0xFE]);
+    file.push(text.len() as u8);
+    file.extend_from_slice(text.as_bytes());
+    file.push(0);
+    file.extend_from_slice(&[0x2C]);
+    file.extend_from_slice(&0u16.to_le_bytes());
+    file.extend_from_slice(&0u16.to_le_bytes());
+    file.extend_from_slice(&1u16.to_le_bytes());
+    file.extend_from_slice(&1u16.to_le_bytes());
+    file.push(0);
+    file.push(2);
+    file.push(2);
+    file.extend_from_slice(&[0x44, 0x01]);
+    file.push(0);
+    file.push(0x3B);
+    file
+}
+
+const BOTH_MARKERS: &str = "a cat\nNegative prompt: blur\nSteps: 20";
+
+/// 種別ごとに派生フォルダへ仕分けられること（通し統合）。
+#[test]
+fn sorts_video_audio_and_gif_into_derived_folders() {
+    let dir = TempDir::new();
+    // MP4: mdta の prompt（JSON）→ ComfyUI → comfyui_video
+    fs::write(
+        dir.path.join("clip.mp4"),
+        mp4_with_mdta("com.apple.quicktime.prompt", "{\"1\":{\"class_type\":\"KSampler\"}}"),
+    )
+    .unwrap();
+    // WebM: Matroska の workflow → ComfyUI → comfyui_video
+    fs::write(dir.path.join("clip.webm"), webm_with_tag("WORKFLOW", "{}")).unwrap();
+    // FLAC: prompt（JSON）→ ComfyUI → comfyui_audio
+    fs::write(
+        dir.path.join("track.flac"),
+        flac_with_comments(&["prompt={\"1\":{\"class_type\":\"KSampler\"}}"]),
+    )
+    .unwrap();
+    // MP3: TXXX parameters → WebUI → webui_audio
+    fs::write(
+        dir.path.join("track.mp3"),
+        mp3_with_txxx("parameters", "a cat\nSteps: 20"),
+    )
+    .unwrap();
+    // WAV: ICMT の本文判定（両マーカー）→ WebUI → webui_audio
+    fs::write(dir.path.join("voice.wav"), wav_with_comment(BOTH_MARKERS)).unwrap();
+    // GIF: comment の本文判定（両マーカー）→ WebUI → webui_img
+    fs::write(dir.path.join("anim.gif"), gif_with_comment(BOTH_MARKERS)).unwrap();
+
+    let output = run(&[&dir.path.to_string_lossy()]);
+    let out = stdout(&output);
+    assert!(output.status.success(), "{out}{}", stderr(&output));
+    assert!(out.contains("Found 6 files."), "{out}");
+
+    assert!(dir.path.join("comfyui_video/clip.mp4").is_file(), "{out}");
+    assert!(dir.path.join("comfyui_video/clip.webm").is_file(), "{out}");
+    assert!(dir.path.join("comfyui_audio/track.flac").is_file(), "{out}");
+    assert!(dir.path.join("webui_audio/track.mp3").is_file(), "{out}");
+    assert!(dir.path.join("webui_audio/voice.wav").is_file(), "{out}");
+    assert!(dir.path.join("webui_img/anim.gif").is_file(), "{out}");
+
+    // 再実行では派生フォルダを除外する（完全一致）。
+    let rerun = run(&[&dir.path.to_string_lossy()]);
+    let rerun_out = stdout(&rerun);
+    assert!(rerun_out.contains("Found 0 files."), "{rerun_out}");
+}
+
+/// 拡張子の大小不問と、実形式による種別判定（拡張子と形式が違う場合は実形式に従う）。
+#[test]
+fn extension_case_and_real_format_decide_the_folder() {
+    let dir = TempDir::new();
+    // 大文字拡張子。
+    fs::write(
+        dir.path.join("LOUD.MP4"),
+        mp4_with_mdta("prompt", "{\"1\":{\"class_type\":\"KSampler\"}}"),
+    )
+    .unwrap();
+    // 拡張子 .mp3 でも中身が FLAC なら音声（種別は同じだが実形式で決まる）。
+    fs::write(
+        dir.path.join("liar.mp3"),
+        flac_with_comments(&["prompt={\"1\":{\"class_type\":\"KSampler\"}}"]),
+    )
+    .unwrap();
+
+    let output = run(&[&dir.path.to_string_lossy()]);
+    let out = stdout(&output);
+    assert!(output.status.success(), "{out}{}", stderr(&output));
+    assert!(dir.path.join("comfyui_video/LOUD.MP4").is_file(), "{out}");
+    assert!(dir.path.join("comfyui_audio/liar.mp3").is_file(), "{out}");
+}
+
+/// 直接指定・リンク経由のどちらでも同じ仕分け先になること。
+#[test]
+fn direct_and_link_inputs_sort_the_same() {
+    let dir = TempDir::new();
+    let nested = dir.path.join("source");
+    fs::create_dir_all(&nested).unwrap();
+    let file = nested.join("track.flac");
+    fs::write(
+        &file,
+        flac_with_comments(&["prompt={\"1\":{\"class_type\":\"KSampler\"}}"]),
+    )
+    .unwrap();
+
+    // 直接指定。
+    let output = run(&[&file.to_string_lossy()]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(nested.join("comfyui_audio/track.flac").is_file());
+
+    // リンク経由（作成できない環境はスキップ）。
+    let original = nested.join("comfyui_audio/track.flac");
+    let outside = dir.path.join("linked.flac");
+    let created = {
+        #[cfg(windows)]
+        {
+            Command::new("cmd")
+                .args(["/C", "mklink"])
+                .arg(&outside)
+                .arg(&original)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&original, &outside).is_ok()
+        }
+    };
+    if !created {
+        eprintln!("skipped: cannot create a link on this environment");
+        return;
+    }
+    let output = run(&[&outside.to_string_lossy()]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    // リンク自体は残り、実ファイルの親（source）へ移る。
+    assert!(outside.exists(), "the link itself must stay");
+    assert!(nested.join("comfyui_audio/track.flac").is_file());
+}
+
+/// 未完スキャンでも分類が確定すれば仕分け、`Incomplete scans:` に数える（終了コードは不変）。
+#[test]
+fn incomplete_scan_still_sorts_and_is_counted() {
+    let dir = TempDir::new();
+    // moov のサイズを実際より大きく宣言して途中で切れた MP4 にする。
+    let mut file = ftyp();
+    let mut broken = mp4_with_mdta("prompt", "{\"1\":{\"class_type\":\"KSampler\"}}");
+    let moov_start = broken.len() - 20;
+    let _ = moov_start;
+    broken.truncate(broken.len() - 8);
+    file.extend_from_slice(&broken[ftyp().len()..]);
+    fs::write(dir.path.join("broken.mp4"), &file).unwrap();
+    // 正常なファイルも並べる。
+    fs::write(
+        dir.path.join("ok.flac"),
+        flac_with_comments(&["prompt={\"1\":{\"class_type\":\"KSampler\"}}"]),
+    )
+    .unwrap();
+
+    let output = run(&[&dir.path.to_string_lossy()]);
+    let out = stdout(&output);
+    let err = stderr(&output);
+    // 終了コードは未完では変わらない。
+    assert!(output.status.success(), "{out}{err}");
+    assert!(out.contains("Incomplete scans: 1"), "{out}");
+}
