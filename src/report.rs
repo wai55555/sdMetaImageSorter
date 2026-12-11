@@ -187,6 +187,26 @@ mod tests {
         assert!(report.failed());
     }
 
+    /// 未完フラグは結果区分に依らず、どの区分でも 1 件として数える（§5）。
+    #[test]
+    fn incomplete_is_counted_for_every_result_category() {
+        for result in [
+            ProcessResult::Sorted(TargetType::ComfyUI),
+            ProcessResult::SortedWithWarning(TargetType::WebUI, "remove failed".to_string()),
+            ProcessResult::SkippedNoMetadata,
+            ProcessResult::DestConflict,
+            ProcessResult::DestUnavailable,
+        ] {
+            let report = Report::default();
+            report.record(&result, true);
+            assert_eq!(report.target(&report.incomplete), 1, "{result:?}");
+
+            let report = Report::default();
+            report.record(&result, false);
+            assert_eq!(report.target(&report.incomplete), 0, "{result:?}");
+        }
+    }
+
     /// T-34（REQ-TRN-03）: dest 作成不可はファイル単位で数え、和に含める。
     #[test]
     fn t34_dest_unavailable_counts_each_file() {

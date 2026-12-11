@@ -821,6 +821,10 @@ fn a_link_to_a_derived_folder_is_left_in_the_legacy_folder() {
     fs::write(derived.join("clip.mp4"), b"x").unwrap();
     let legacy = dir.path.join("webui_image");
     fs::create_dir_all(&legacy).unwrap();
+    // 陽性対照: 通常ファイルは移行される（移行が丸ごと no-op でも通るテストにしない）。
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.extend_from_slice(&[0u8; 32]);
+    fs::write(legacy.join("photo.png"), &png).unwrap();
     let alias = legacy.join("alias");
     let created = {
         #[cfg(windows)]
@@ -845,6 +849,10 @@ fn a_link_to_a_derived_folder_is_left_in_the_legacy_folder() {
 
     let output = run(&[&dir.path.to_string_lossy()]);
     assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        dir.path.join("webui_img/photo.png").is_file(),
+        "the plain file must be migrated"
+    );
     // リンクは旧フォルダ内に残り、移行先へは移動しない。
     assert!(
         fs::symlink_metadata(&alias).is_ok(),
@@ -893,4 +901,91 @@ fn an_incomplete_file_with_a_source_removal_failure_is_counted() {
         "{out}"
     );
     assert!(out.contains("  -> ComfyUI: 1"), "{out}");
+}
+
+/// 旧フォルダとそれへの別名リンクが同居しても、走査順に依らず移行成功・エラーなしになる。
+#[test]
+fn a_legacy_folder_and_its_alias_do_not_depend_on_walk_order() {
+    for alias_name in ["aalias", "zalias"] {
+        let dir = TempDir::new();
+        let legacy = dir.path.join("webui_image");
+        fs::create_dir_all(&legacy).unwrap();
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(&[0u8; 32]);
+        fs::write(legacy.join("photo.png"), &png).unwrap();
+        let alias = dir.path.join(alias_name);
+        let created = {
+            #[cfg(windows)]
+            {
+                Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&alias)
+                    .arg(&legacy)
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false)
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&legacy, &alias).is_ok()
+            }
+        };
+        if !created {
+            eprintln!("skipped: cannot create a link on this environment");
+            return;
+        }
+
+        let output = run(&[&dir.path.to_string_lossy()]);
+        let out = stdout(&output);
+        let err = stderr(&output);
+        assert!(output.status.success(), "{alias_name}: {out}{err}");
+        assert!(
+            out.contains("  -> Collection errors: 0"),
+            "{alias_name}: {out}{err}"
+        );
+        assert!(
+            dir.path.join("webui_img/photo.png").is_file(),
+            "{alias_name}: the legacy folder must be migrated: {out}"
+        );
+    }
+}
+
+/// 旧フォルダ内の、派生名と同名の「通常ファイル」へのリンクは移行する（残置はフォルダのみ）。
+#[test]
+fn a_link_to_a_plain_file_with_a_derived_name_is_migrated() {
+    let dir = TempDir::new();
+    let plain = dir.path.join("comfyui_video");
+    fs::write(&plain, b"plain file").unwrap();
+    let legacy = dir.path.join("webui_image");
+    fs::create_dir_all(&legacy).unwrap();
+    let alias = legacy.join("alias");
+    let created = {
+        #[cfg(windows)]
+        {
+            // ファイルへのシンボリックリンクは権限が要る。作れない環境はスキップする。
+            Command::new("cmd")
+                .args(["/C", "mklink"])
+                .arg(&alias)
+                .arg(&plain)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&plain, &alias).is_ok()
+        }
+    };
+    if !created {
+        eprintln!("skipped: cannot create a file link on this environment");
+        return;
+    }
+
+    let output = run(&[&dir.path.to_string_lossy()]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    // リンクは移行先へ動く（旧フォルダに残置しない）。
+    assert!(
+        fs::symlink_metadata(dir.path.join("webui_img/alias")).is_ok(),
+        "a link to a plain file must be migrated"
+    );
 }
