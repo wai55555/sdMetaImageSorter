@@ -168,9 +168,7 @@ impl<'a> Collector<'a> {
             Ok(real) => real,
             Err(error) => {
                 // 移行で改名された旧フォルダ（古い一覧からの二重到達）だけを素通りさせる。
-                if error.kind() == std::io::ErrorKind::NotFound
-                    && self.migrated_sources.contains(&loose_key(dir))
-                {
+                if error.kind() == std::io::ErrorKind::NotFound && self.is_handled_source(dir) {
                     return;
                 }
                 self.record_collection_error(dir, &format!("Canonicalize failed: {}", error));
@@ -199,10 +197,14 @@ impl<'a> Collector<'a> {
                         return;
                     }
                 };
-                let migrated = migrate_legacy_directory(&real, &parent.join(target_name), self.args);
-                // 移行の成否にかかわらず、この実パスは以後の二重到達として扱う。
-                self.record_migrated(vec![source_key(&real)]);
-                match migrated {
+                // 同じ旧フォルダへ別経路（別名リンク等）で再度到達した場合は再試行しない
+                // （移行失敗が二重に計上されるのを防ぐ）。
+                if self.is_handled_source(&real) {
+                    return;
+                }
+                // 成否にかかわらず、この旧フォルダは以後の二重到達として扱う。
+                self.record_migrated(vec![real.clone()]);
+                match migrate_legacy_directory(&real, &parent.join(target_name), self.args) {
                     Ok(()) => {}
                     Err(error) => self.record_collection_error(dir, &error),
                 }
@@ -299,26 +301,29 @@ impl<'a> Collector<'a> {
         }
     }
 
-    /// 移行した旧フォルダの実パスを記録する（以後の二重到達を判別する）。
+    /// 移行を試みた旧フォルダを記録する（以後の二重到達を判別する）。
     fn record_migrated(&mut self, sources: Vec<PathBuf>) {
         for source in sources {
-            self.migrated_sources.insert(loose_key(&source));
+            if let Some(key) = identity_key(&source) {
+                self.migrated_sources.insert(key);
+            }
         }
     }
 
-    /// リンクの指す先が「移行済みの旧フォルダ」か（壊れリンクの二重到達判定）。
+    /// 既に移行を試みた旧フォルダか。
+    fn is_handled_source(&self, path: &Path) -> bool {
+        identity_key(path)
+            .is_some_and(|key| self.migrated_sources.iter().any(|seen| keys_match(seen, &key)))
+    }
+
+    /// リンクの指す先（連鎖を辿る）が「移行を試みた旧フォルダ」か。
     fn link_points_at_migrated(&self, link: &Path) -> bool {
-        let Ok(target) = fs::read_link(link) else {
-            return false;
-        };
-        let resolved = if target.is_absolute() {
-            target
-        } else {
-            link.parent()
-                .map(|parent| parent.join(&target))
-                .unwrap_or(target)
-        };
-        self.migrated_sources.contains(&loose_key(&resolved))
+        match resolve_link(link) {
+            Some(target) => identity_key(&target).is_some_and(|key| {
+                self.migrated_sources.iter().any(|seen| keys_match(seen, &key))
+            }),
+            None => false,
+        }
     }
 
     fn record_collection_error(&mut self, path: &Path, message: &str) {
@@ -349,11 +354,42 @@ fn source_key(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// 表記ゆれ（`\\?\` 接頭辞・区切り・大小文字）を吸収した比較用キー。
-fn loose_key(path: &Path) -> String {
-    let text = path.to_string_lossy();
-    let text = text.strip_prefix("\\\\?\\").unwrap_or(&text);
-    text.replace('/', "\\").to_lowercase()
+/// パスの同一性キー。親を実パスへ解決して末尾名を付けるため、リンク経由の到達や
+/// `.` / `..` を含む表記を吸収できる。
+fn identity_key(path: &Path) -> Option<String> {
+    let name = path.file_name()?;
+    let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty());
+    let parent_real = match parent {
+        Some(parent) => fs::canonicalize(parent).ok()?,
+        None => fs::canonicalize(".").ok()?,
+    };
+    let mut key = parent_real.to_string_lossy().into_owned();
+    if !key.ends_with(std::path::MAIN_SEPARATOR) {
+        key.push(std::path::MAIN_SEPARATOR);
+    }
+    key.push_str(&name.to_string_lossy());
+    Some(key)
+}
+
+/// 大小文字を区別しないファイルシステムでのみ畳み込み比較する。
+fn keys_match(left: &str, right: &str) -> bool {
+    left == right || (cfg!(windows) && left.eq_ignore_ascii_case(right))
+}
+
+/// リンクを辿って最終的な指す先を返す（壊れリンクでも連鎖を辿る）。
+fn resolve_link(link: &Path) -> Option<PathBuf> {
+    let mut current = link.to_path_buf();
+    for _ in 0..16 {
+        let Ok(target) = fs::read_link(&current) else {
+            return Some(current);
+        };
+        current = if target.is_absolute() {
+            target
+        } else {
+            current.parent()?.join(target)
+        };
+    }
+    None
 }
 
 /// 実パスのファイル名。
@@ -961,6 +997,27 @@ fn t27_direct_file_filters_output_folders_and_extensions() {
     );
     let _ = fs::remove_dir_all(root);
 }
+
+    /// 同一性キーは `.` / `..` を含む表記を吸収する。
+    #[test]
+    fn identity_key_resolves_dot_segments() {
+        let root = temp_dir("identity");
+        fs::create_dir_all(root.join("x/y")).unwrap();
+        let base = identity_key(&root.join("x/y")).expect("key");
+        let dotted = identity_key(&root.join("x/y/../y")).expect("key");
+        assert_eq!(base, dotted);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// 大小文字を区別しないファイルシステムでのみ畳み込み比較する。
+    #[test]
+    fn keys_match_follows_the_file_system_case_rules() {
+        assert!(keys_match("a\\b", "a\\b"));
+        #[cfg(windows)]
+        assert!(keys_match("A\\B", "a\\b"));
+        #[cfg(not(windows))]
+        assert!(!keys_match("A\\B", "a\\b"));
+    }
 
     /// 直接指定の拡張子判定は入力（リンク名）基準、収集は実パス基準で行う。
     /// リンクを作れない環境でも判別できるよう、表示名と実パスを分けて直接渡す。

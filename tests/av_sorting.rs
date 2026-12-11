@@ -983,9 +983,155 @@ fn a_link_to_a_plain_file_with_a_derived_name_is_migrated() {
 
     let output = run(&[&dir.path.to_string_lossy()]);
     assert!(output.status.success(), "{}", stderr(&output));
-    // リンクは移行先へ動く（旧フォルダに残置しない）。
+    // リンクは移行先へ動き、リンクのまま元のファイルを指す。旧位置には残らない。
+    let moved = dir.path.join("webui_img/alias");
+    let moved_metadata = fs::symlink_metadata(&moved).expect("the link must be migrated");
     assert!(
-        fs::symlink_metadata(dir.path.join("webui_img/alias")).is_ok(),
-        "a link to a plain file must be migrated"
+        moved_metadata.file_type().is_symlink(),
+        "the moved entry must still be a link"
     );
+    assert_eq!(
+        fs::read_link(&moved).unwrap(),
+        plain,
+        "the moved link must still point at the original file"
+    );
+    assert!(
+        fs::symlink_metadata(&alias).is_err(),
+        "the link must not remain in the legacy folder"
+    );
+}
+
+/// ジャンクションを作る（作成できない環境では false）。
+#[cfg(windows)]
+fn make_junction(link: &Path, target: &Path) -> bool {
+    Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
+/// 親フォルダ自体がリンク経由で到達しても、旧フォルダと別名リンクの同居でエラーにしない。
+#[cfg(windows)]
+#[test]
+fn a_legacy_folder_reached_through_a_link_parent_is_handled() {
+    let dir = TempDir::new();
+    let group = dir.path.join("group");
+    let legacy = group.join("webui_image");
+    fs::create_dir_all(&legacy).unwrap();
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.extend_from_slice(&[0u8; 32]);
+    fs::write(legacy.join("photo.png"), &png).unwrap();
+    let alias = group.join("alias");
+    if !make_junction(&alias, &legacy) {
+        eprintln!("skipped: cannot create a junction on this environment");
+        return;
+    }
+    // リンク名を `group` より前にして、リンク経由の列挙を先に走らせる。
+    let group_link = dir.path.join("agroup_link");
+    if !make_junction(&group_link, &group) {
+        eprintln!("skipped: cannot create a junction on this environment");
+        return;
+    }
+
+    let output = run(&[&dir.path.to_string_lossy()]);
+    let out = stdout(&output);
+    let err = stderr(&output);
+    assert!(output.status.success(), "{out}{err}");
+    assert!(out.contains("  -> Collection errors: 0"), "{out}{err}");
+    assert!(group.join("webui_img/photo.png").is_file(), "{out}");
+}
+
+/// 別名リンクの指す先に `.` / `..` が含まれても二重到達として扱う。
+#[cfg(windows)]
+#[test]
+fn aliases_with_dotted_targets_are_handled() {
+    for alias_name in ["adot", "zdot"] {
+        let dir = TempDir::new();
+        let legacy = dir.path.join("webui_image");
+        fs::create_dir_all(&legacy).unwrap();
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(&[0u8; 32]);
+        fs::write(legacy.join("photo.png"), &png).unwrap();
+        // 相対（`.` を含む）ターゲットのジャンクション。
+        let created = Command::new("cmd")
+            .current_dir(&dir.path)
+            .args(["/C", "mklink", "/J"])
+            .arg(alias_name)
+            .arg(".\\webui_image")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false);
+        if !created {
+            eprintln!("skipped: cannot create a junction on this environment");
+            return;
+        }
+
+        let output = run(&[&dir.path.to_string_lossy()]);
+        let out = stdout(&output);
+        let err = stderr(&output);
+        assert!(output.status.success(), "{alias_name}: {out}{err}");
+        assert!(
+            out.contains("  -> Collection errors: 0"),
+            "{alias_name}: {out}{err}"
+        );
+        assert!(
+            dir.path.join("webui_img/photo.png").is_file(),
+            "{alias_name}: {out}"
+        );
+    }
+}
+
+/// 別名リンクの連鎖（alias2 -> alias -> 旧フォルダ）でも二重到達として扱う。
+#[cfg(windows)]
+#[test]
+fn chained_aliases_are_handled() {
+    let dir = TempDir::new();
+    let legacy = dir.path.join("webui_image");
+    fs::create_dir_all(&legacy).unwrap();
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.extend_from_slice(&[0u8; 32]);
+    fs::write(legacy.join("photo.png"), &png).unwrap();
+    let first = dir.path.join("adot");
+    if !make_junction(&first, &legacy) {
+        eprintln!("skipped: cannot create a junction on this environment");
+        return;
+    }
+    let second = dir.path.join("zchain");
+    if !make_junction(&second, &first) {
+        eprintln!("skipped: cannot create a junction on this environment");
+        return;
+    }
+
+    let output = run(&[&dir.path.to_string_lossy()]);
+    let out = stdout(&output);
+    let err = stderr(&output);
+    assert!(output.status.success(), "{out}{err}");
+    assert!(out.contains("  -> Collection errors: 0"), "{out}{err}");
+    assert!(dir.path.join("webui_img/photo.png").is_file(), "{out}");
+}
+
+/// 移行に失敗したとき、旧フォルダと別名リンクの両到達で二重に計上しない。
+#[cfg(windows)]
+#[test]
+fn a_failed_migration_is_counted_once() {
+    let dir = TempDir::new();
+    let legacy = dir.path.join("webui_image");
+    fs::create_dir_all(&legacy).unwrap();
+    fs::write(legacy.join("inner.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+    // 移行先を通常ファイルとして塞ぐ（移行は失敗する）。
+    fs::write(dir.path.join("webui_img"), b"not a directory").unwrap();
+    let alias = dir.path.join("alias");
+    if !make_junction(&alias, &legacy) {
+        eprintln!("skipped: cannot create a junction on this environment");
+        return;
+    }
+
+    let output = run(&[&dir.path.to_string_lossy()]);
+    let out = stdout(&output);
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{out}{err}");
+    assert!(out.contains("  -> Collection errors: 1"), "{out}{err}");
 }
