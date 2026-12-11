@@ -732,3 +732,165 @@ fn incomplete_file_with_an_unavailable_destination_is_counted() {
     // ファイルは動かず、元の場所に残る。
     assert!(dir.path.join("broken.flac").is_file());
 }
+
+/// リンクファイルの直接指定はリンク名で拡張子を判定する（走査経路と揃える）。
+#[test]
+fn a_direct_link_is_filtered_by_its_link_name() {
+    let dir = TempDir::new();
+    // 実体は対象外拡張子（.bin）、リンク名は対象拡張子（.png）。
+    let real = dir.path.join("data.bin");
+    fs::write(
+        &real,
+        flac_with_comments(&["prompt={\"1\":{\"class_type\":\"KSampler\"}}"]),
+    )
+    .unwrap();
+    let link = dir.path.join("track.png");
+    let created = {
+        #[cfg(windows)]
+        {
+            Command::new("cmd")
+                .args(["/C", "mklink"])
+                .arg(&link)
+                .arg(&real)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real, &link).is_ok()
+        }
+    };
+    if !created {
+        eprintln!("skipped: cannot create a link on this environment");
+        return;
+    }
+
+    let output = run(&[&link.to_string_lossy()]);
+    let out = stdout(&output);
+    assert!(output.status.success(), "{out}{}", stderr(&output));
+    assert!(out.contains("Found 1 files."), "{out}");
+    // 実体は実形式で判定され、実ファイル名のまま音声フォルダへ移る。
+    assert!(dir.path.join("comfyui_audio/data.bin").is_file(), "{out}");
+}
+
+/// 旧フォルダ内ファイルの直接指定で移行に失敗したら、警告を出して collection error に数える。
+#[test]
+fn a_failed_migration_for_a_direct_legacy_file_is_reported() {
+    let dir = TempDir::new();
+    let legacy = dir.path.join("webui_image");
+    fs::create_dir_all(&legacy).unwrap();
+    fs::write(legacy.join("inner.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+    // 移行先を通常ファイルとして塞ぐ（移行は失敗する）。
+    fs::write(dir.path.join("webui_img"), b"not a directory").unwrap();
+
+    let output = run(&[&legacy.join("inner.png").to_string_lossy()]);
+    let out = stdout(&output);
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{out}{err}");
+    assert!(
+        err.contains("Could not migrate existing output folders (continuing)"),
+        "{err}"
+    );
+    assert!(out.contains("  -> Collection errors: 1"), "{out}");
+    assert!(out.contains("  -> Excluded (output folder / unsupported): 1"), "{out}");
+}
+
+/// 旧フォルダ直下の、派生名と同名の「通常ファイル」は移行する（残置は派生名フォルダのみ）。
+#[test]
+fn a_file_named_like_a_derived_folder_is_migrated() {
+    let dir = TempDir::new();
+    let legacy = dir.path.join("webui_image");
+    fs::create_dir_all(&legacy).unwrap();
+    fs::write(legacy.join("comfyui_video"), b"plain file").unwrap();
+
+    let output = run(&[&dir.path.to_string_lossy()]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        dir.path.join("webui_img/comfyui_video").is_file(),
+        "a plain file with a derived name must be migrated"
+    );
+}
+
+/// 旧フォルダ内の派生名フォルダへのリンクは、移行先が無くても残置する。
+#[test]
+fn a_link_to_a_derived_folder_is_left_in_the_legacy_folder() {
+    let dir = TempDir::new();
+    let derived = dir.path.join("comfyui_video");
+    fs::create_dir_all(&derived).unwrap();
+    fs::write(derived.join("clip.mp4"), b"x").unwrap();
+    let legacy = dir.path.join("webui_image");
+    fs::create_dir_all(&legacy).unwrap();
+    let alias = legacy.join("alias");
+    let created = {
+        #[cfg(windows)]
+        {
+            Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&alias)
+                .arg(&derived)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&derived, &alias).is_ok()
+        }
+    };
+    if !created {
+        eprintln!("skipped: cannot create a link on this environment");
+        return;
+    }
+
+    let output = run(&[&dir.path.to_string_lossy()]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    // リンクは旧フォルダ内に残り、移行先へは移動しない。
+    assert!(
+        fs::symlink_metadata(&alias).is_ok(),
+        "the derived-folder link must stay"
+    );
+    assert!(
+        fs::symlink_metadata(dir.path.join("webui_img/alias")).is_err(),
+        "the link must not be moved to the destination"
+    );
+}
+
+/// 戻し先への作成後に元ファイルを削除できない未完ファイルは、SortedWithWarning に計上し
+/// 未完件数にも数える（終了コードは 1）。
+#[cfg(windows)]
+#[test]
+fn an_incomplete_file_with_a_source_removal_failure_is_counted() {
+    let dir = TempDir::new();
+    let source = dir.path.join("broken.flac");
+    fs::write(
+        &source,
+        flac_truncated_comments(&["prompt={\"1\":{\"class_type\":\"KSampler\"}}"]),
+    )
+    .unwrap();
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    let denied = Command::new("icacls")
+        .arg(&source)
+        .args(["/deny", &format!("{}:(DE)", user)])
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false);
+    if !denied {
+        eprintln!("skipped: cannot deny delete permission on this environment");
+        return;
+    }
+    let output = run(&[&dir.path.to_string_lossy()]);
+    let _ = Command::new("icacls")
+        .arg(&source)
+        .args(["/remove:d", &user])
+        .output();
+
+    let out = stdout(&output);
+    assert_eq!(output.status.code(), Some(1), "{out}{}", stderr(&output));
+    assert!(out.contains("Incomplete scans: 1"), "{out}");
+    assert!(
+        out.contains("  -> (warning) Source not removed: 1"),
+        "{out}"
+    );
+    assert!(out.contains("  -> ComfyUI: 1"), "{out}");
+}

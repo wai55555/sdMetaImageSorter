@@ -106,7 +106,15 @@ impl<'a> Collector<'a> {
                 return;
             }
             if has_legacy_ancestor(&real, self.args) {
-                let _ = prepare_file_input(&real, self.args);
+                // 旧フォルダ内のファイルは移行してから除外する（移行の失敗は通常経路と同じ扱い）。
+                let (_, warning) = prepare_file_input(&real, self.args);
+                if let Some(warning) = warning {
+                    eprintln!(
+                        "[WARN] Could not migrate existing output folders (continuing): {}",
+                        warning
+                    );
+                    self.collection_errors += 1;
+                }
                 self.excluded += 1;
                 return;
             }
@@ -120,25 +128,21 @@ impl<'a> Collector<'a> {
                 );
                 self.collection_errors += 1;
             }
-            self.collect_direct_file(&path);
+            // 拡張子は入力（リンク名）で判定する。走査経路と同じ扱いに揃える。
+            let collected_real = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            self.collect_direct_file(input, &collected_real);
         }
     }
 
     /// REQ-COL-05: 直接指定されたファイルにも、走査と同じ拡張子フィルタと
     /// 出力フォルダ除外を適用する。
-    fn collect_direct_file(&mut self, path: &Path) {
-        let real = match fs::canonicalize(path) {
-            Ok(real) => real,
-            Err(error) => {
-                self.record_collection_error(path, &format!("Canonicalize failed: {}", error));
-                self.excluded += 1;
-                return;
-            }
-        };
-        if is_supported_media_path(path) && !has_output_folder_ancestor(&real, self.args) {
+    /// `display` は入力表記（拡張子判定に使う。リンクはリンク名基準）、
+    /// `real` は実パス（祖先判定・収集・移動に使う）。
+    fn collect_direct_file(&mut self, display: &Path, real: &Path) {
+        if is_supported_media_path(display) && !has_output_folder_ancestor(real, self.args) {
             self.collected.push(CollectedFile {
-                display: path.to_path_buf(),
-                real,
+                display: display.to_path_buf(),
+                real: real.to_path_buf(),
             });
         } else {
             self.excluded += 1;
@@ -151,7 +155,11 @@ impl<'a> Collector<'a> {
         let real = match fs::canonicalize(dir) {
             Ok(real) => real,
             Err(error) => {
-                self.record_collection_error(dir, &format!("Canonicalize failed: {}", error));
+                // 移行で改名された旧フォルダや同じ実体への別名リンクなど、走査中に
+                // 消えた／辿れなくなったパスは二重到達として素通りさせる。
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    self.record_collection_error(dir, &format!("Canonicalize failed: {}", error));
+                }
                 return;
             }
         };
@@ -505,17 +513,30 @@ fn contains_derived_child(source: &Path, args: &Args) -> bool {
             return false;
         };
         for entry in entries.filter_map(|entry| entry.ok()) {
-            let is_dir = entry
-                .file_type()
-                .map(|file_type| file_type.is_dir())
-                .unwrap_or(false);
-            if !is_dir {
-                continue;
-            }
-            if is_current_output_name(&entry.file_name().to_string_lossy(), args) {
+            let file_type = match entry.file_type() {
+                Ok(file_type) => file_type,
+                Err(_) => continue,
+            };
+            if is_current_output_name(&entry.file_name().to_string_lossy(), args)
+                && (file_type.is_dir()
+                    || (file_type.is_symlink()
+                        && fs::metadata(entry.path())
+                            .map(|metadata| metadata.is_dir())
+                            .unwrap_or(false)))
+            {
                 return true;
             }
-            if walk(&entry.path(), args, depth + 1) {
+            if file_type.is_symlink() {
+                if fs::canonicalize(entry.path())
+                    .ok()
+                    .and_then(|real| real_name(&real))
+                    .is_some_and(|name| is_current_output_name(&name, args))
+                {
+                    return true;
+                }
+                continue;
+            }
+            if file_type.is_dir() && walk(&entry.path(), args, depth + 1) {
                 return true;
             }
         }
@@ -541,8 +562,14 @@ fn merge_legacy_directory_contents(
             .map_err(|e| format!("Read file type for {:?} failed: {}", source_entry, e))?;
         // 派生名フォルダ（動画・音声などの仕分け先）は移行せず旧フォルダ内に残す。
         // リンク越しに派生名フォルダを指す場合も動かさない。
+        // 派生名と同名の「通常ファイル」は移行対象に戻す。
         let entry_name = entry.file_name().to_string_lossy().into_owned();
-        if is_current_output_name(&entry_name, args) {
+        let is_directory_like = source_type.is_dir()
+            || (source_type.is_symlink()
+                && fs::metadata(source_entry.as_path())
+                    .map(|metadata| metadata.is_dir())
+                    .unwrap_or(false));
+        if is_directory_like && is_current_output_name(&entry_name, args) {
             continue;
         }
         if source_type.is_symlink()
@@ -848,14 +875,41 @@ fn t27_direct_file_filters_output_folders_and_extensions() {
     let (files, _) = collector.finish();
 
     assert_eq!(collector.excluded, 2);
+    // 直接指定は入力表記のまま保持する（リンク名基準の拡張子判定と表示のため）。
     assert_eq!(
         files.iter().map(|file| file.display.clone()).collect::<Vec<_>>(),
-        vec![fs::canonicalize(root.join("ok.png")).unwrap()]
+        vec![root.join("ok.png")]
     );
     let _ = fs::remove_dir_all(root);
 }
 
-fn write_dummy(path: &Path) {
-    fs::write(path, b"x").unwrap();
-}
+    /// 直接指定の拡張子判定は入力（リンク名）基準、収集は実パス基準で行う。
+    /// リンクを作れない環境でも判別できるよう、表示名と実パスを分けて直接渡す。
+    #[test]
+    fn direct_file_filter_uses_the_display_name_and_collects_the_real_path() {
+        let root = temp_dir("direct-display");
+        let real = root.join("data.bin");
+        write_dummy(&real);
+        let args = args();
+        let mut collector = Collector::new(&args);
+        collector.collect_direct_file(Path::new("track.png"), &real);
+        let (files, _) = collector.finish();
+        assert_eq!(collector.excluded, 0);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].display, Path::new("track.png"));
+        assert_eq!(files[0].real, real);
+
+        // 実パス側が出力フォルダ配下なら除外する（判定は実パス基準）。
+        let inside = root.join("comfyui_img");
+        fs::create_dir_all(&inside).unwrap();
+        write_dummy(&inside.join("a.bin"));
+        let mut collector = Collector::new(&args);
+        collector.collect_direct_file(Path::new("a.png"), &inside.join("a.bin"));
+        assert_eq!(collector.excluded, 1);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    fn write_dummy(path: &Path) {
+        fs::write(path, b"x").unwrap();
+    }
 }

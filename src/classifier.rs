@@ -1732,6 +1732,25 @@ mod tests {
     }
 
     #[test]
+    fn lowercase_dream_is_classified_for_id3_and_mdta() {
+        let dream = "\"a cat\" -s 50 -S 12345 -C 7.5 -A k_lms";
+        // Id3 / mdta は小文字の正規形も受ける。
+        assert_eq!(
+            classify_av(&[av(Source::Id3, dream, "dream")]),
+            TargetType::InvokeAI
+        );
+        assert_eq!(
+            classify_av(&[av(Source::Mp4Meta, dream, "com.apple.quicktime.dream")]),
+            TargetType::InvokeAI
+        );
+        // XMP 由来の小文字キーは既存アームのみ（分類しない）。
+        assert_eq!(
+            classify_av(&[av(Source::Mp4Xmp, dream, "dream")]),
+            TargetType::None
+        );
+    }
+
+    #[test]
     fn easy_diffusion_signal_precedes_novelai_like_the_image_arm() {
         // use_stable_diffusion_model は Easy Diffusion 段（NovelAI 強より優先される）。
         assert_eq!(
