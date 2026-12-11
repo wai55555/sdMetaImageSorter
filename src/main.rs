@@ -377,6 +377,28 @@ mod tests {
     }
 
     #[test]
+    fn derived_folder_name_collisions_are_rejected() {
+        // comfyui の動画名 `x_video` と webui の画像名 `x_video` が衝突する。
+        let mut args = default_args();
+        args.comfy_dir_name = "x".to_string();
+        args.webui_dir_name = "x_video".to_string();
+        let error = validate_output_folder_names(&args).unwrap_err();
+        assert!(error.contains("collide"), "{error}");
+
+        // 既定名の組み合わせは衝突しない。
+        assert!(validate_output_folder_names(&default_args()).is_ok());
+    }
+
+    #[test]
+    fn legacy_name_collision_is_rejected() {
+        // 画像用名が旧名 `webui_image` と一致すると移行対象に吸われるため開始前エラー。
+        let mut args = default_args();
+        args.comfy_dir_name = "webui_image".to_string();
+        let error = validate_output_folder_names(&args).unwrap_err();
+        assert!(error.contains("legacy"), "{error}");
+    }
+
+    #[test]
     fn collects_images_and_migrates_legacy_directory_in_one_pass() {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let root = std::env::temp_dir().join(format!(
@@ -399,7 +421,7 @@ mod tests {
 
         assert_eq!(
             files.iter().map(|file| file.display.clone()).collect::<Vec<_>>(),
-            vec![root.join("batch/a.png")]
+            vec![fs::canonicalize(root.join("batch/a.png")).unwrap()]
         );
         assert_eq!(duplicates, 0);
         assert!(!root.join("webui_image").exists());

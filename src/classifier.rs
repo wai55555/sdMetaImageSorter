@@ -495,9 +495,14 @@ impl ClassifierSink {
             "parameters" => {
                 if !empty {
                     let has_sui = body.contains("\"sui_image_params\"");
-                    if unproven && has_sui {
-                        // unproven の parameters + sui は SwarmUI 方向のみ。
-                        self.weak_vote(Dir::Swarm, "sui_image_params");
+                    if unproven {
+                        // unproven は弱票のみ。sui 含有時は SwarmUI 方向のみ、
+                        // 非含有時は WebUI 方向の弱票にして単独確定させない。
+                        if has_sui {
+                            self.weak_vote(Dir::Swarm, "sui_image_params");
+                        } else {
+                            self.weak_vote(Dir::WebUI, "parameters");
+                        }
                     } else {
                         self.webui_strong = true;
                         if has_sui {
@@ -539,7 +544,12 @@ impl ClassifierSink {
             }
             "use_stable_diffusion_model" => {
                 if !empty {
-                    self.raise(unproven, Dir::WebUI, "use_stable_diffusion_model");
+                    // 画像側と同じ Easy Diffusion 段（WebUI 強より優先されない）。
+                    if unproven {
+                        self.weak_vote(Dir::WebUI, "use_stable_diffusion_model");
+                    } else {
+                        self.easy_diffusion = true;
+                    }
                 }
             }
             "aipromptinformation" => {
@@ -577,6 +587,22 @@ impl ClassifierSink {
             (true, false) => self.weak_vote(Dir::WebUI, "negprompt"),
             (false, true) => self.weak_vote(Dir::WebUI, "steps"),
             (false, false) => {}
+        }
+    }
+
+    /// 1 レコードから WebUI 方向へ 1 票だけ立てる本文判定（優先順: comment_both > steps > negprompt）。
+    fn observe_av_comment_single(&mut self, body: &str) {
+        let window = limited_bytes(body, TEXT_SCAN_LIMIT);
+        let negative = contains_bytes(window, b"Negative prompt:");
+        let steps = contains_bytes(window, b"Steps: ");
+        let kind = match (negative, steps) {
+            (true, true) => Some("comment_both"),
+            (false, true) => Some("steps"),
+            (true, false) => Some("negprompt"),
+            (false, false) => None,
+        };
+        if let Some(kind) = kind {
+            self.weak_vote(Dir::WebUI, kind);
         }
     }
 
@@ -625,13 +651,18 @@ impl ClassifierSink {
                 }
             }
             "UserComment" => {
-                if is_draw_things_json(body) {
+                // 画像 XMP と同じく各アームを独立に評価する（排他にしない）。
+                // unproven では 1 レコードから同方向へ最大 1 票とし、
+                // WebUI 方向は drawthings > comment_both > steps > negprompt の優先順で選ぶ。
+                let drawthings = is_draw_things_json(body);
+                if drawthings {
                     if unproven {
                         self.weak_vote(Dir::WebUI, "drawthings");
                     } else {
                         self.webui_strong = true;
                     }
-                } else if contains_bytes(body.as_bytes(), b"\"Comment\":")
+                }
+                if contains_bytes(body.as_bytes(), b"\"Comment\":")
                     && contains_bytes(body.as_bytes(), b"\"Description\":")
                 {
                     if unproven {
@@ -639,15 +670,21 @@ impl ClassifierSink {
                     } else {
                         self.novelai_strong = true;
                     }
-                } else {
-                    self.observe_av_comment(body, unproven);
-                    if contains_bytes(limited_bytes(body, TEXT_SCAN_LIMIT), b"\"workflow\"") {
-                        if unproven {
-                            self.weak_vote(Dir::Comfy, "comfy_recorded");
-                        } else {
-                            self.weak_comfy_recorded = true;
-                        }
+                }
+                if contains_bytes(limited_bytes(body, TEXT_SCAN_LIMIT), b"\"workflow\"") {
+                    if unproven {
+                        self.weak_vote(Dir::Comfy, "comfy_recorded");
+                    } else {
+                        self.weak_comfy_recorded = true;
                     }
+                }
+                if unproven {
+                    // Draw Things が成立した場合は WebUI 方向の票を重ねない。
+                    if !drawthings {
+                        self.observe_av_comment_single(body);
+                    }
+                } else {
+                    self.observe_av_comment(body, false);
                 }
             }
             "ImageDescription" => self.observe_av_comment(body, unproven),
@@ -689,8 +726,12 @@ impl ClassifierSink {
             "parameters" => {
                 if !empty {
                     let has_sui = body.contains("\"sui_image_params\"");
-                    if unproven && has_sui {
-                        self.weak_vote(Dir::Swarm, "sui_image_params");
+                    if unproven {
+                        if has_sui {
+                            self.weak_vote(Dir::Swarm, "sui_image_params");
+                        } else {
+                            self.weak_vote(Dir::WebUI, "parameters");
+                        }
                     } else {
                         self.webui_strong = true;
                         if has_sui {
@@ -731,7 +772,12 @@ impl ClassifierSink {
             }
             "use_stable_diffusion_model" => {
                 if !empty {
-                    self.raise(unproven, Dir::WebUI, "use_stable_diffusion_model");
+                    // 画像側と同じ Easy Diffusion 段（WebUI 強より優先されない）。
+                    if unproven {
+                        self.weak_vote(Dir::WebUI, "use_stable_diffusion_model");
+                    } else {
+                        self.easy_diffusion = true;
+                    }
                 }
             }
             // description / title は従来どおり分類に使わない。
@@ -808,9 +854,12 @@ impl ClassifierSink {
             return Some(TargetType::InvokeAI);
         }
         // ComfyUI 方向は unproven 弱票を含む複合に限り確定させる（証明済みのみでは確定しない）。
-        if !self.av_weak_comfy.is_empty()
-            && self.av_weak_comfy.len() + usize::from(self.weak_comfy_recorded) >= 2
-        {
+        // 証明済みと unproven の同種（comfy_recorded）は 1 種類として数える。
+        let mut comfy_kinds = self.av_weak_comfy.clone();
+        if self.weak_comfy_recorded {
+            comfy_kinds.insert("comfy_recorded");
+        }
+        if !self.av_weak_comfy.is_empty() && comfy_kinds.len() >= 2 {
             return Some(TargetType::ComfyUI);
         }
         if self.novelai_weak_kinds().len() >= 2 {
@@ -898,9 +947,9 @@ fn exact_key(keyword: &str) -> Option<&'static str> {
         "use_stable_diffusion_model" => "use_stable_diffusion_model",
         "aipromptinformation" => "aipromptinformation",
         "digitalsourcetype" => "digitalsourcetype",
-        "Comment" => "comment",
-        "Description" => "description",
-        "Software" => "software",
+        "Comment" | "comment" => "comment",
+        "Description" | "description" => "description",
+        "Software" | "software" => "software",
         _ => return None,
     })
 }
@@ -1282,6 +1331,8 @@ mod tests {
         sink.decide().unwrap_or(TargetType::None)
     }
 
+    const BOTH_MARKERS: &str = "a cat\nNegative prompt: blur\nSteps: 20";
+
     fn av<'a>(source: Source, body: &'a str, keyword: &'a str) -> RecordView<'a> {
         RecordView {
             source,
@@ -1490,6 +1541,33 @@ mod tests {
             sink.on_record(record);
         }
         assert_eq!(sink.decide(), None);
+
+        // AV Source の全種を網羅する（証明済み・unproven の双方）。
+        let av_sources = [
+            Source::Mp4Meta,
+            Source::Mp4Legacy,
+            Source::Mp4Xmp,
+            Source::MatroskaTag,
+            Source::FlacComment,
+            Source::OggComment,
+            Source::Id3,
+            Source::RiffInfo,
+            Source::GifComment,
+            Source::GifXmp,
+        ];
+        for source in av_sources {
+            let mut sink = ClassifierSink::default();
+            for record in [
+                av(source, "{\"a\":1}", "prompt"),
+                av(source, "{}", "workflow"),
+                av(source, "a cat\nNegative prompt: blur\nSteps: 20", "comment"),
+                av_detail(source, "{\"a\":1}", "prompt", AV_FALLBACK_UNPROVEN),
+                av_detail(source, "{}", "workflow", AV_FALLBACK_UNPROVEN),
+            ] {
+                sink.on_record(&record);
+            }
+            assert_eq!(sink.decide(), None, "{source:?}");
+        }
     }
 
     #[test]
@@ -1540,6 +1618,146 @@ mod tests {
                 av_detail(Source::FlacComment, "a cat", "workflow", AV_FALLBACK_UNPROVEN),
             ]),
             TargetType::None
+        );
+    }
+
+
+    #[test]
+    fn unproven_parameters_is_only_a_weak_vote() {
+        // sui 非含有: WebUI 方向の弱票。単独では確定しない。
+        assert_eq!(
+            classify_av(&[av_detail(Source::Mp4Meta, "a cat\nSteps: 20", "parameters", AV_FALLBACK_UNPROVEN)]),
+            TargetType::None
+        );
+        // WebUI 方向の別種と複合すれば確定する。
+        assert_eq!(
+            classify_av(&[
+                av_detail(Source::Mp4Meta, "a cat\nSteps: 20", "parameters", AV_FALLBACK_UNPROVEN),
+                av_detail(Source::Mp4Meta, "x", "aipromptinformation", AV_FALLBACK_UNPROVEN),
+            ]),
+            TargetType::WebUI
+        );
+        // sui 含有: SwarmUI 方向のみ。WebUI 方向には数えない。
+        assert_eq!(
+            classify_av(&[av_detail(
+                Source::Mp4Meta,
+                "{\"sui_image_params\":{}}",
+                "parameters",
+                AV_FALLBACK_UNPROVEN
+            )]),
+            TargetType::None
+        );
+        assert_eq!(
+            classify_av(&[
+                av_detail(
+                    Source::Mp4Meta,
+                    "{\"sui_image_params\":{}}",
+                    "parameters",
+                    AV_FALLBACK_UNPROVEN
+                ),
+                av_detail(Source::Mp4Meta, "y", "sui_extra_data", AV_FALLBACK_UNPROVEN),
+            ]),
+            TargetType::SwarmUI
+        );
+    }
+
+    #[test]
+    fn xmp_usercomment_evaluates_all_arms_independently() {
+        let drawthings = "{\"c\":\"a cat\",\"steps\":20,\"sampler\":\"euler\",\"seed\":1,\"size\":\"512x512\"}";
+        // Draw Things と Steps が同時でも、unproven は WebUI 方向 1 票に丸める（単独では確定しない）。
+        assert_eq!(
+            classify_av(&[av_detail(
+                Source::Mp4Xmp,
+                &format!("{}\nSteps: 20", drawthings),
+                "UserComment",
+                AV_FALLBACK_UNPROVEN
+            )]),
+            TargetType::None
+        );
+        // 排他分岐にしない: パック（NovelAI 方向）と本文マーカー（WebUI 方向）が同居し、
+        // さらに WebUI 方向の別種が加われば 2 種類で確定する。
+        assert_eq!(
+            classify_av(&[
+                av_detail(
+                    Source::Mp4Xmp,
+                    "{\"Comment\":\"{}\",\"Description\":\"a cat\"}\nSteps: 20",
+                    "UserComment",
+                    AV_FALLBACK_UNPROVEN
+                ),
+                av_detail(Source::Mp4Xmp, "z", "AIPromptInformation", AV_FALLBACK_UNPROVEN),
+            ]),
+            TargetType::WebUI
+        );
+    }
+
+    #[test]
+    fn proven_and_unproven_comfy_recorded_count_as_one_kind() {
+        // 証明済みの workflow 部分一致（記録弱）と unproven の同種は 1 種類。
+        assert_eq!(
+            classify_av(&[
+                av(Source::PngXmp, "\"workflow\" is here", "UserComment"),
+                av_detail(Source::Mp4Xmp, "\"workflow\"", "UserComment", AV_FALLBACK_UNPROVEN),
+            ]),
+            TargetType::None
+        );
+        // unproven の workflow キーが加われば 2 種類で確定する。
+        assert_eq!(
+            classify_av(&[
+                av(Source::PngXmp, "\"workflow\" is here", "UserComment"),
+                av_detail(Source::Mp4Meta, "{}", "workflow", AV_FALLBACK_UNPROVEN),
+            ]),
+            TargetType::ComfyUI
+        );
+    }
+
+    #[test]
+    fn lowercase_av_keys_match_the_capitalised_aliases() {
+        // Mdta の leaf 化後・Id3 の小文字も資本化別名と同じに扱う。
+        assert_eq!(
+            classify_av(&[av(Source::Mp4Meta, BOTH_MARKERS, "com.apple.quicktime.comment")]),
+            TargetType::WebUI
+        );
+        assert_eq!(
+            classify_av(&[av(Source::Id3, BOTH_MARKERS, "comment")]),
+            TargetType::WebUI
+        );
+        assert_eq!(
+            classify_av(&[av(Source::Id3, BOTH_MARKERS, "description")]),
+            TargetType::WebUI
+        );
+        assert_eq!(
+            classify_av(&[av(Source::Id3, "NovelAI", "software")]),
+            TargetType::NovelAI
+        );
+    }
+
+    #[test]
+    fn easy_diffusion_signal_precedes_novelai_like_the_image_arm() {
+        // use_stable_diffusion_model は Easy Diffusion 段（NovelAI 強より優先される）。
+        assert_eq!(
+            classify_av(&[
+                av(Source::FlacComment, "sd_xl", "use_stable_diffusion_model"),
+                av(Source::FlacComment, "NovelAI", "software"),
+            ]),
+            TargetType::WebUI
+        );
+    }
+
+    #[test]
+    fn weak_complex_priority_and_order_independence() {
+        let swarm = av_detail(Source::FlacComment, "x", "sui_image_params", AV_FALLBACK_UNPROVEN);
+        let swarm2 = av_detail(Source::FlacComment, "y", "sui_extra_data", AV_FALLBACK_UNPROVEN);
+        let invoke = av_detail(Source::MatroskaTag, "z", "invokeai_metadata", AV_FALLBACK_UNPROVEN);
+        let invoke2 = av_detail(Source::MatroskaTag, "w", "invokeai_graph", AV_FALLBACK_UNPROVEN);
+        // SwarmUI > InvokeAI。
+        assert_eq!(
+            classify_av(&[swarm.clone(), swarm2.clone(), invoke.clone(), invoke2.clone()]),
+            TargetType::SwarmUI
+        );
+        // 逆順でも同じ（順序に依存しない）。
+        assert_eq!(
+            classify_av(&[invoke2, invoke, swarm2, swarm]),
+            TargetType::SwarmUI
         );
     }
 

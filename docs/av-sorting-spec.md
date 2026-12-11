@@ -38,10 +38,13 @@
   末尾一致では除外しない。接続先は走査・直接指定ファイルの祖先判定・旧フォルダ移行の
   停止判定・フォルダ入力の祖先判定・リンク先実パスの祖先判定。
 - 直接入力（ファイル／フォルダ／リンク）の除外は `excluded` に数える（フォルダは 1 件）。
+  除外判定は移行より前に置き、派生フォルダ配下の指定では移行副作用を実行しない。
   走査経由の除外は数えない（現行維持）。
 - リンクはリンク先実パスを保持し、実ファイルを移す（リンク自体は残す）。重複排除も実パス基準。
 - 祖先判定は `canonicalize` 基準（失敗は収集エラー）。
-- 旧フォルダ移行: 派生名フォルダはマージで移動せず残す（非空の旧フォルダの存続を許容）。
+- 旧フォルダ移行: 派生名フォルダは移行せず旧フォルダ内に残す。派生名を子孫に含む旧フォルダは
+  rename せず展開マージに倒し、非空で残る旧フォルダ・中間フォルダの `remove_dir` 失敗は
+  エラーにしない。
 - `.avif` かつ形式 `Mp4` のときだけ種別を画像とする（拡張子は大小不問。リンクは実パス基準）。
 
 ## 3. 種別判定とフォルダ名派生
@@ -87,9 +90,9 @@
   他 AI 名 = 中、AI 名でなければ分類しない。`ISFT` / `TSSE` / `TSS` / encoder / vendor /
   writingapp / muxingapp は不使用。
 - Mp4Xmp / GifXmp は既存 XMP アームと同じ判定（CreatorTool / AIPromptInformation /
-  DigitalSourceType / UserComment / ImageDescription 等）。AV 対応表は適用しない
-  （小文字キーは無効）。例外として `comfy_workflow` / `invokeai_workflow` /
-  `invokeai_graph` は AV 対応表で補う。
+  DigitalSourceType / UserComment / ImageDescription 等）。UserComment は画像 XMP と同様に
+  各アームを独立評価する（排他にしない）。AV 対応表は適用しない（小文字キーは無効）。
+  例外として `comfy_workflow` / `invokeai_workflow` / `invokeai_graph` は AV 対応表で補う。
 
 ### 4.3 値検証
 

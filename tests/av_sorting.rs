@@ -99,7 +99,28 @@ fn mdta_item(index: u32, value: &[u8]) -> Vec<u8> {
     atom(&index.to_be_bytes(), &data_atom(value))
 }
 
+/// 最終ブロックフラグが立たないまま末尾に達した FLAC（レコードは読めるが完了しない）。
+fn flac_truncated_comments(entries: &[&str]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&(0u32).to_le_bytes());
+    payload.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for entry in entries {
+        payload.extend_from_slice(&(entry.len() as u32).to_le_bytes());
+        payload.extend_from_slice(entry.as_bytes());
+    }
+    let mut file = b"fLaC".to_vec();
+    file.extend_from_slice(&flac_block(0, &[0u8; 34], false));
+    file.extend_from_slice(&flac_block(4, &payload, false));
+    file
+}
+
 fn mp4_with_mdta(key: &str, value: &str) -> Vec<u8> {
+    let mut file = ftyp();
+    file.extend_from_slice(&build_moov(key, value));
+    file
+}
+
+fn build_moov(key: &str, value: &str) -> Vec<u8> {
     let ilst = {
         let mut payload = mdta_item(1, value.as_bytes());
         payload.truncate(payload.len());
@@ -112,14 +133,9 @@ fn mp4_with_mdta(key: &str, value: &str) -> Vec<u8> {
         payload.extend_from_slice(&ilst);
         atom(b"meta", &payload)
     };
-    let moov = {
-        let mut payload = hdlr(b"mdir");
-        payload.extend_from_slice(&meta);
-        atom(b"moov", &payload)
-    };
-    let mut file = ftyp();
-    file.extend_from_slice(&moov);
-    file
+    let mut payload = hdlr(b"mdir");
+    payload.extend_from_slice(&meta);
+    atom(b"moov", &payload)
 }
 
 // ---- WebM（Matroska Tags） ----
@@ -338,9 +354,9 @@ fn extension_case_and_real_format_decide_the_folder() {
         mp4_with_mdta("prompt", "{\"1\":{\"class_type\":\"KSampler\"}}"),
     )
     .unwrap();
-    // 拡張子 .mp3 でも中身が FLAC なら音声（種別は同じだが実形式で決まる）。
+    // 拡張子 .mp4 でも中身が FLAC なら音声フォルダへ（種別が変わる組）。
     fs::write(
-        dir.path.join("liar.mp3"),
+        dir.path.join("liar.mp4"),
         flac_with_comments(&["prompt={\"1\":{\"class_type\":\"KSampler\"}}"]),
     )
     .unwrap();
@@ -349,7 +365,7 @@ fn extension_case_and_real_format_decide_the_folder() {
     let out = stdout(&output);
     assert!(output.status.success(), "{out}{}", stderr(&output));
     assert!(dir.path.join("comfyui_video/LOUD.MP4").is_file(), "{out}");
-    assert!(dir.path.join("comfyui_audio/liar.mp3").is_file(), "{out}");
+    assert!(dir.path.join("comfyui_audio/liar.mp4").is_file(), "{out}");
 }
 
 /// 直接指定・リンク経由のどちらでも同じ仕分け先になること。
@@ -370,8 +386,14 @@ fn direct_and_link_inputs_sort_the_same() {
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(nested.join("comfyui_audio/track.flac").is_file());
 
-    // リンク経由（作成できない環境はスキップ）。
-    let original = nested.join("comfyui_audio/track.flac");
+    // リンク経由: まだ仕分けされていない実ファイルへのリンク（作成できない環境はスキップ）。
+    let second = nested.join("second.flac");
+    fs::write(
+        &second,
+        flac_with_comments(&["prompt={\"1\":{\"class_type\":\"KSampler\"}}"]),
+    )
+    .unwrap();
+    let original = second.clone();
     let outside = dir.path.join("linked.flac");
     let created = {
         #[cfg(windows)]
@@ -395,23 +417,22 @@ fn direct_and_link_inputs_sort_the_same() {
     }
     let output = run(&[&outside.to_string_lossy()]);
     assert!(output.status.success(), "{}", stderr(&output));
-    // リンク自体は残り、実ファイルの親（source）へ移る。
+    // リンク自体は残り、実ファイルは実パスの親（source）の仕分け先へ移る。
     assert!(outside.exists(), "the link itself must stay");
-    assert!(nested.join("comfyui_audio/track.flac").is_file());
+    assert!(nested.join("comfyui_audio/second.flac").is_file());
+    assert!(!second.exists(), "the real file must be moved");
 }
 
 /// 未完スキャンでも分類が確定すれば仕分け、`Incomplete scans:` に数える（終了コードは不変）。
 #[test]
 fn incomplete_scan_still_sorts_and_is_counted() {
     let dir = TempDir::new();
-    // moov のサイズを実際より大きく宣言して途中で切れた MP4 にする。
-    let mut file = ftyp();
-    let mut broken = mp4_with_mdta("prompt", "{\"1\":{\"class_type\":\"KSampler\"}}");
-    let moov_start = broken.len() - 20;
-    let _ = moov_start;
-    broken.truncate(broken.len() - 8);
-    file.extend_from_slice(&broken[ftyp().len()..]);
-    fs::write(dir.path.join("broken.mp4"), &file).unwrap();
+    // 末尾で途切れた FLAC（レコードは読めるが完了しない）。
+    fs::write(
+        dir.path.join("broken.flac"),
+        flac_truncated_comments(&["prompt={\"1\":{\"class_type\":\"KSampler\"}}"]),
+    )
+    .unwrap();
     // 正常なファイルも並べる。
     fs::write(
         dir.path.join("ok.flac"),
@@ -425,4 +446,84 @@ fn incomplete_scan_still_sorts_and_is_counted() {
     // 終了コードは未完では変わらない。
     assert!(output.status.success(), "{out}{err}");
     assert!(out.contains("Incomplete scans: 1"), "{out}");
+    // 分類が残っているので仕分けまで行う。
+    assert!(dir.path.join("comfyui_audio/broken.flac").is_file(), "{out}");
+    assert!(dir.path.join("comfyui_audio/ok.flac").is_file(), "{out}");
+    assert!(out.contains("  -> ComfyUI: 2"), "{out}");
+}
+
+/// 出力フォルダ自体への別名リンクを入力・走査しても中身を収集しない（除外を突破しない）。
+#[test]
+fn alias_links_to_output_folders_are_not_collected() {
+    let dir = TempDir::new();
+    let output = dir.path.join("comfyui_img");
+    fs::create_dir_all(&output).unwrap();
+    fs::write(
+        output.join("inside.png"),
+        b"\x89PNG\r\n\x1a\n",
+    )
+    .unwrap();
+    let alias = dir.path.join("alias");
+    let created = {
+        #[cfg(windows)]
+        {
+            Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&alias)
+                .arg(&output)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&output, &alias).is_ok()
+        }
+    };
+    if !created {
+        eprintln!("skipped: cannot create a link on this environment");
+        return;
+    }
+
+    // リンク自体を入力にしても、走査しても収集しない。
+    let direct = run(&[&alias.to_string_lossy()]);
+    let direct_out = stdout(&direct);
+    assert!(direct.status.success(), "{}", stderr(&direct));
+    assert!(direct_out.contains("Found 0 files."), "{direct_out}");
+
+    let parent = dir.path.clone();
+    let scanned = run(&[&parent.to_string_lossy()]);
+    let scanned_out = stdout(&scanned);
+    assert!(scanned.status.success(), "{}", stderr(&scanned));
+    assert!(scanned_out.contains("Found 0 files."), "{scanned_out}");
+}
+
+/// 旧フォルダ移行で派生名フォルダ（動画・音声の仕分け先）は移動せず旧フォルダ内に残す。
+#[test]
+fn legacy_migration_leaves_derived_folders_in_place() {
+    let dir = TempDir::new();
+    let legacy = dir.path.join("webui_image");
+    fs::create_dir_all(legacy.join("comfyui_video")).unwrap();
+    fs::write(
+        legacy.join("comfyui_video/clip.mp4"),
+        mp4_with_mdta("prompt", "{\"1\":{\"class_type\":\"KSampler\"}}"),
+    )
+    .unwrap();
+    // 旧フォルダ直下の画像は従来どおり移行される。
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.extend_from_slice(&[0u8; 32]);
+    fs::write(legacy.join("photo.png"), &png).unwrap();
+
+    let output = run(&[&dir.path.to_string_lossy()]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    // 派生名フォルダは移行されず旧フォルダ内に残る。
+    assert!(
+        legacy.join("comfyui_video/clip.mp4").is_file(),
+        "the derived folder must stay in the legacy folder"
+    );
+    assert!(
+        !dir.path.join("webui_img/comfyui_video").exists(),
+        "the derived folder must not be merged into the current output folder"
+    );
 }

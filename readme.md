@@ -296,6 +296,30 @@ C:\Images\
   ├── 003.jpg  (そのまま)
 ```
 
+動画・音声・GIF も同じ分類の種別フォルダへ入ります（種別は実形式で判定）。
+
+実行前：
+```text
+C:\Media\
+  ├── 101.mp4   (ComfyUI製の動画)
+  ├── 102.flac  (ComfyUI製の音声)
+  ├── 103.mp3   (WebUI製の音声)
+  ├── 104.gif   (WebUI製のアニメーション)
+```
+
+実行後：
+```text
+C:\Media\
+  ├── comfyui_video\
+  │     └── 101.mp4
+  ├── comfyui_audio\
+  │     └── 102.flac
+  ├── webui_audio\
+  │     └── 103.mp3
+  ├── webui_img\
+  │     └── 104.gif
+```
+
 ## ライセンス
 
 [MIT License](LICENSE)

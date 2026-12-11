@@ -53,10 +53,45 @@ impl<'a> Collector<'a> {
     }
 
     /// 1 つの入力（フォルダまたはファイル）を収集する。
+    ///
+    /// 除外判定は移行より前に置く（派生フォルダ配下の指定で移行副作用を起こさない）。
     pub fn collect_input(&mut self, input: &Path) {
+        let real = match fs::canonicalize(input) {
+            Ok(real) => real,
+            Err(error) => {
+                self.record_collection_error(input, &format!("Canonicalize failed: {}", error));
+                return;
+            }
+        };
+
         if input.is_dir() {
+            // 祖先（自身は除く）に出力名・旧名があれば除外する（移行もしない）。
+            if has_output_folder_ancestor(&real, self.args) {
+                self.excluded += 1;
+                return;
+            }
+            let own = real_name(&real);
+            if own.as_deref().is_some_and(|name| is_current_output_name(name, self.args)) {
+                // 派生名フォルダ自体の指定は処理しない。
+                self.excluded += 1;
+                return;
+            }
+            if own
+                .as_deref()
+                .is_some_and(|name| is_legacy_output_name(name, self.args))
+            {
+                // 旧フォルダ自体の指定は移行してから除外する（中身は仕分けない）。
+                match prepare_folder_input(&real, self.args) {
+                    Ok(_) => self.excluded += 1,
+                    Err(error) => {
+                        eprintln!("[ERROR] Could not migrate existing output folders: {}", error);
+                        std::process::exit(1);
+                    }
+                }
+                return;
+            }
             // フォルダ指定時の移行範囲と挙動は現行どおり（REQ-COL-04）。
-            match prepare_folder_input(input, self.args) {
+            match prepare_folder_input(&real, self.args) {
                 Ok(path) => self.walk_dir(&path, false),
                 Err(error) => {
                     eprintln!("[ERROR] Could not migrate existing output folders: {}", error);
@@ -64,6 +99,11 @@ impl<'a> Collector<'a> {
                 }
             }
         } else if input.is_file() {
+            // 除外（拡張子・出力名の祖先）を移行より先に判定する。
+            if !is_supported_media_path(input) || has_output_folder_ancestor(&real, self.args) {
+                self.excluded += 1;
+                return;
+            }
             let (path, warning) = prepare_file_input(input, self.args);
             if let Some(warning) = warning {
                 // REQ-COL-04: 移行の失敗は指定ファイルの仕分けを中止させない。
@@ -99,17 +139,21 @@ impl<'a> Collector<'a> {
     }
 
     fn walk_dir(&mut self, dir: &Path, via_link: bool) {
-        // 出力フォルダ（15 名）と旧出力フォルダの配下は走査しない。
-        match fs::canonicalize(dir) {
-            Ok(real) => {
-                if has_output_folder_ancestor(&real, self.args) {
-                    return;
-                }
-            }
+        // 出力フォルダ（15 名）と旧出力フォルダは、実パス基準で自身の名前と祖先名を見る
+        // （別名リンク経由で出力フォルダ自体を辿っても中身を収集しない）。
+        let real = match fs::canonicalize(dir) {
+            Ok(real) => real,
             Err(error) => {
                 self.record_collection_error(dir, &format!("Canonicalize failed: {}", error));
                 return;
             }
+        };
+        if has_output_folder_ancestor(&real, self.args)
+            || real_name(&real)
+                .as_deref()
+                .is_some_and(|name| is_current_output_name(name, self.args))
+        {
+            return;
         }
         if let Some(name) = dir.file_name().map(|name| name.to_string_lossy()) {
             if let Some(target_name) = legacy_target_name(&name, self.args) {
@@ -117,7 +161,7 @@ impl<'a> Collector<'a> {
                     let migrated = dir
                         .parent()
                         .ok_or_else(|| "Legacy output folder has no parent".to_string())
-                        .and_then(|parent| migrate_legacy_directory(dir, &parent.join(target_name)));
+                        .and_then(|parent| migrate_legacy_directory(dir, &parent.join(target_name), self.args));
                     if let Err(error) = migrated {
                         self.record_collection_error(dir, &error);
                     }
@@ -185,6 +229,10 @@ impl<'a> Collector<'a> {
                         if is_supported_media_path(&path) {
                             match fs::canonicalize(&path) {
                                 Ok(real) => {
+                                    // リンク先実パスが出力名・旧名の配下なら収集しない。
+                                    if has_output_folder_ancestor(&real, self.args) {
+                                        return;
+                                    }
                                     self.links_followed += 1;
                                     self.collected.push(CollectedFile { display: path, real });
                                 }
@@ -238,6 +286,18 @@ impl<'a> Collector<'a> {
     }
 }
 
+/// 実パスのファイル名。
+fn real_name(real: &Path) -> Option<String> {
+    real.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+}
+
+/// 旧出力フォルダ名か（移行対象の名前）。
+fn is_legacy_output_name(name: &str, args: &Args) -> bool {
+    legacy_target_name(name, args)
+        .is_some_and(|target| !name.eq_ignore_ascii_case(target))
+}
+
 /// 実パスが出力フォルダ（派生 15 名）または旧名の配下にあるか。
 fn has_output_folder_ancestor(real: &Path, args: &Args) -> bool {
     real.ancestors().skip(1).any(|ancestor| {
@@ -258,7 +318,7 @@ fn prepare_folder_input(path: &Path, args: &Args) -> Result<PathBuf, String> {
             if !name.eq_ignore_ascii_case(target_name) {
                 let parent = path.parent().ok_or("Legacy output folder has no parent")?;
                 let destination = parent.join(target_name);
-                migrate_legacy_directory(path, &destination)?;
+                migrate_legacy_directory(path, &destination, args)?;
                 migrate_legacy_output_dirs(parent, args)?;
                 return Ok(destination);
             }
@@ -295,7 +355,7 @@ fn prepare_file_input(path: &Path, args: &Args) -> (PathBuf, Option<String>) {
                         )
                     }
                 };
-                return match migrate_legacy_directory(parent, &destination) {
+                return match migrate_legacy_directory(parent, &destination, args) {
                     Ok(()) => (destination.join(relative), None),
                     Err(error) => (path.to_path_buf(), Some(error)),
                 };
@@ -324,7 +384,7 @@ fn migrate_legacy_children(parent: &Path, args: &Args) -> Result<(), String> {
         let name = entry.file_name().to_string_lossy().into_owned();
         if let Some(target_name) = legacy_target_name(&name, args) {
             if !name.eq_ignore_ascii_case(target_name) {
-                migrate_legacy_directory(&entry.path(), &parent.join(target_name))?;
+                migrate_legacy_directory(&entry.path(), &parent.join(target_name), args)?;
             }
         }
     }
@@ -336,7 +396,7 @@ fn migrate_legacy_output_dirs(root: &Path, args: &Args) -> Result<(), String> {
         if let Some(target_name) = legacy_target_name(&name, args) {
             if !name.eq_ignore_ascii_case(target_name) {
                 let parent = root.parent().ok_or("Legacy output folder has no parent")?;
-                return migrate_legacy_directory(root, &parent.join(target_name));
+                return migrate_legacy_directory(root, &parent.join(target_name), args);
             }
         }
         if is_current_output_name(&name, args) {
@@ -362,7 +422,7 @@ fn migrate_legacy_output_dirs(root: &Path, args: &Args) -> Result<(), String> {
             let name = entry.file_name().to_string_lossy().into_owned();
             if let Some(target_name) = legacy_target_name(&name, args) {
                 if !name.eq_ignore_ascii_case(target_name) {
-                    migrate_legacy_directory(&child, &parent.join(target_name))?;
+                    migrate_legacy_directory(&child, &parent.join(target_name), args)?;
                 }
             } else if !is_current_output_name(&name, args) {
                 pending.push(child);
@@ -372,38 +432,78 @@ fn migrate_legacy_output_dirs(root: &Path, args: &Args) -> Result<(), String> {
     Ok(())
 }
 
-fn migrate_legacy_directory(source: &Path, destination: &Path) -> Result<(), String> {
+fn migrate_legacy_directory(
+    source: &Path,
+    destination: &Path,
+    args: &Args,
+) -> Result<(), String> {
     if source == destination {
         return Ok(());
     }
-    match fs::symlink_metadata(destination) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            fs::rename(source, destination).map_err(|e| {
-                format!(
-                    "Rename {:?} to {:?} failed: {}",
-                    source, destination, e
-                )
-            })?;
-            println!("[INFO] Renamed legacy folder {:?} -> {:?}", source, destination);
+    // 派生名フォルダを子孫に含む旧フォルダは rename せず、展開マージに倒す
+    // （派生名フォルダは旧フォルダ内に残す）。
+    let force_merge = contains_derived_child(source, args);
+    if !force_merge {
+        match fs::symlink_metadata(destination) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::rename(source, destination).map_err(|e| {
+                    format!(
+                        "Rename {:?} to {:?} failed: {}",
+                        source, destination, e
+                    )
+                })?;
+                println!("[INFO] Renamed legacy folder {:?} -> {:?}", source, destination);
+                return Ok(());
+            }
+            Err(e) => return Err(format!("Inspect destination {:?} failed: {}", destination, e)),
+            Ok(metadata) if metadata.file_type().is_dir() => {}
+            Ok(_) => {
+                return Err(format!(
+                    "Migration destination exists and is not a directory: {:?}",
+                    destination
+                ))
+            }
         }
-        Err(e) => return Err(format!("Inspect destination {:?} failed: {}", destination, e)),
-        Ok(metadata) if metadata.file_type().is_dir() => {
-            merge_legacy_directory_contents(source, destination)?;
-            fs::remove_dir(source)
-                .map_err(|e| format!("Remove migrated legacy folder {:?} failed: {}", source, e))?;
-            println!("[INFO] Merged legacy folder {:?} into {:?}", source, destination);
-        }
-        Ok(_) => {
-            return Err(format!(
-                "Migration destination exists and is not a directory: {:?}",
-                destination
-            ))
-        }
+    }
+    if fs::symlink_metadata(destination).is_err() {
+        fs::create_dir(destination).map_err(|e| {
+            format!(
+                "Create migration destination {:?} failed: {}",
+                destination, e
+            )
+        })?;
+    }
+    merge_legacy_directory_contents(source, destination, args)?;
+    // 派生名フォルダなどが残ると旧フォルダは空にならない。残置を許容する。
+    match fs::remove_dir(source) {
+        Ok(()) => println!("[INFO] Merged legacy folder {:?} into {:?}", source, destination),
+        Err(e) => println!(
+            "[INFO] Merged legacy folder {:?} into {:?} (kept: {})",
+            source, destination, e
+        ),
     }
     Ok(())
 }
 
-fn merge_legacy_directory_contents(source: &Path, destination: &Path) -> Result<(), String> {
+/// 直下に派生名フォルダ（15 名）を含むか。
+fn contains_derived_child(source: &Path, args: &Args) -> bool {
+    let Ok(entries) = fs::read_dir(source) else {
+        return false;
+    };
+    entries.filter_map(|entry| entry.ok()).any(|entry| {
+        entry
+            .file_type()
+            .map(|file_type| file_type.is_dir())
+            .unwrap_or(false)
+            && is_current_output_name(&entry.file_name().to_string_lossy(), args)
+    })
+}
+
+fn merge_legacy_directory_contents(
+    source: &Path,
+    destination: &Path,
+    args: &Args,
+) -> Result<(), String> {
     let entries =
         fs::read_dir(source).map_err(|e| format!("Read legacy folder {:?} failed: {}", source, e))?;
     for entry in entries {
@@ -414,6 +514,11 @@ fn merge_legacy_directory_contents(source: &Path, destination: &Path) -> Result<
         let source_type = entry
             .file_type()
             .map_err(|e| format!("Read file type for {:?} failed: {}", source_entry, e))?;
+        // 派生名フォルダ（動画・音声などの仕分け先）は移行せず旧フォルダ内に残す。
+        let entry_name = entry.file_name().to_string_lossy().into_owned();
+        if source_type.is_dir() && is_current_output_name(&entry_name, args) {
+            continue;
+        }
         let destination_metadata = match fs::symlink_metadata(&destination_entry) {
             Ok(metadata) => Some(metadata),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -425,13 +530,13 @@ fn merge_legacy_directory_contents(source: &Path, destination: &Path) -> Result<
                 .as_ref()
                 .is_some_and(|m| m.file_type().is_dir())
         {
-            merge_legacy_directory_contents(&source_entry, &destination_entry)?;
-            fs::remove_dir(&source_entry)
-                .map_err(|e| format!("Remove merged directory {:?} failed: {}", source_entry, e))?;
+            merge_legacy_directory_contents(&source_entry, &destination_entry, args)?;
+            // 派生名フォルダなどが残って空にならない中間フォルダの存続を許容する。
+            let _ = fs::remove_dir(&source_entry);
         } else if destination_metadata.is_none() {
             if source_type.is_file() {
                 if !transfer_for_migration(&source_entry, &destination_entry, false)? {
-                    move_legacy_conflict(&source_entry, destination, &entry.file_name())?;
+                    move_legacy_conflict(&source_entry, destination, &entry.file_name(), args)?;
                 }
             } else {
                 fs::rename(&source_entry, &destination_entry).map_err(|e| {
@@ -442,7 +547,7 @@ fn merge_legacy_directory_contents(source: &Path, destination: &Path) -> Result<
                 })?;
             }
         } else {
-            move_legacy_conflict(&source_entry, destination, &entry.file_name())?;
+            move_legacy_conflict(&source_entry, destination, &entry.file_name(), args)?;
         }
     }
     Ok(())
@@ -461,6 +566,7 @@ fn move_legacy_conflict(
     source: &Path,
     destination_dir: &Path,
     original_name: &std::ffi::OsStr,
+    args: &Args,
 ) -> Result<(), String> {
     let source_metadata = fs::symlink_metadata(source)
         .map_err(|e| format!("Inspect conflict source {:?} failed: {}", source, e))?;
@@ -474,7 +580,7 @@ fn move_legacy_conflict(
         } else if source_metadata.file_type().is_dir() {
             match fs::create_dir(&destination) {
                 Ok(()) => {
-                    merge_legacy_directory_contents(source, &destination)?;
+                    merge_legacy_directory_contents(source, &destination, args)?;
                     fs::remove_dir(source).map_err(|e| {
                         format!("Remove merged conflict folder {:?} failed: {}", source, e)
                     })?;
