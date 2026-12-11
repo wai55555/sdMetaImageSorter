@@ -168,8 +168,20 @@ pub fn snapshot(folder: &Path, category: Option<Category>) -> Result<Snapshot, S
 }
 
 /// ファイル 1 件の判定。sorter 本体と同じ形（ファイルごとに sink を作り catch_unwind で包む）。
+/// 拡張子が `.avif` か（大小文字を区別しない）。
+fn is_avif_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.to_string_lossy().eq_ignore_ascii_case("avif"))
+}
+
 fn decide_file(path: &Path) -> Result<Option<TargetType>, String> {
-    let mut sink = ClassifierSink::default();
+    // REQ-AVIF-01: `.avif` は sorter と同じく AV 経路で分類する（Mp4 形式の AVIF を
+    // 画像として扱うため）。それ以外の拡張子では既定 sink のまま。
+    let mut sink = if is_avif_path(path) {
+        ClassifierSink::with_av()
+    } else {
+        ClassifierSink::default()
+    };
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         fast_meta::scan_file(path, &fast_meta::ScanOptions::default(), &mut sink)
     }));

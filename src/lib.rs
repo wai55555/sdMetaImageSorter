@@ -5,8 +5,9 @@
 //! 本体の外部挙動（CLI・分類結果）は変えない。
 //!
 //! 動画・音声（AV）の分類経路は `ClassifierSink::with_av()` で明示的に有効化した
-//! ときだけ働く。sd_meta_cleanup は `ClassifierSink::default()` を使うため AV 経路は
-//! 無効のままで、対象拡張子も画像 5 種のまま（現行の分類結果を変えない）。
+//! ときだけ働く。sd_meta_cleanup は `.avif` のファイルだけ AV 経路を有効化し、
+//! それ以外は `ClassifierSink::default()`（AV 経路は無効）を使う。対象拡張子は画像 5 種の
+//! ままで、画像の分類結果は両バイナリで同一（共有する分類器の修正は両方に効く）。
 
 pub mod classifier;
 pub mod common;
