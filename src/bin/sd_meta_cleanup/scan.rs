@@ -167,13 +167,13 @@ pub fn snapshot(folder: &Path, category: Option<Category>) -> Result<Snapshot, S
     Ok(snapshot)
 }
 
-/// ファイル 1 件の判定。sorter 本体と同じ形（ファイルごとに sink を作り catch_unwind で包む）。
 /// 拡張子が `.avif` か（大小文字を区別しない）。
 fn is_avif_path(path: &Path) -> bool {
     path.extension()
         .is_some_and(|extension| extension.to_string_lossy().eq_ignore_ascii_case("avif"))
 }
 
+/// ファイル 1 件の判定。sorter 本体と同じ形（ファイルごとに sink を作り catch_unwind で包む）。
 fn decide_file(path: &Path) -> Result<Option<TargetType>, String> {
     // REQ-AVIF-01: `.avif` は sorter と同じく AV 経路で分類する（Mp4 形式の AVIF を
     // 画像として扱うため）。それ以外の拡張子では既定 sink のまま。
@@ -351,13 +351,63 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    /// AVIF は fast_meta 未対応のため常に None になり、戻し対象になる（§6.2 注記の固定）。
+    /// メタデータを持たない AVIF は分類なしとして戻し対象になる。
     #[test]
-    fn avif_files_are_returned_as_none() {
+    fn avif_files_without_metadata_are_returned_as_none() {
         let root = temp_dir("avif");
         fs::write(root.join("x.avif"), b"not really avif").unwrap();
         let snapshot = snapshot(&root, Some(Category::ComfyUI)).unwrap();
         assert_eq!(snapshot.files[0].verdict, Verdict::ReturnNone);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// AVIF は sorter と同じ AV 経路で分類する（`.avif` 以外は既定 sink のまま）。
+    #[test]
+    fn avif_uses_the_av_classification_path() {
+        // brand=avif の ISOBMFF に ComfyUI の prompt を入れたもの。
+        let atom = |kind: &[u8; 4], payload: &[u8]| {
+            let mut out = ((payload.len() + 8) as u32).to_be_bytes().to_vec();
+            out.extend_from_slice(kind);
+            out.extend_from_slice(payload);
+            out
+        };
+        let hdlr = |handler: &[u8; 4]| {
+            let mut payload = vec![0u8; 4];
+            payload.extend_from_slice(handler);
+            payload.extend_from_slice(b"appl");
+            payload.extend_from_slice(&[0u8; 9]);
+            payload.extend_from_slice(b" ");
+            atom(b"hdlr", &payload)
+        };
+        let mut ftyp_payload = b"avif".to_vec();
+        ftyp_payload.extend_from_slice(&0u32.to_be_bytes());
+        ftyp_payload.extend_from_slice(b"avif");
+        let mut keys_payload = vec![0u8; 4];
+        keys_payload.extend_from_slice(&1u32.to_be_bytes());
+        let mut entry = vec![0u8; 4];
+        entry.extend_from_slice(b"mdta");
+        entry.extend_from_slice(b"prompt");
+        let size = entry.len() as u32;
+        entry[0..4].copy_from_slice(&size.to_be_bytes());
+        keys_payload.extend_from_slice(&entry);
+        let mut data_payload = 1u32.to_be_bytes().to_vec();
+        data_payload.extend_from_slice(&[0u8; 4]);
+        data_payload.extend_from_slice(br#"{"1":{"class_type":"KSampler"}}"#);
+        let mut ilst_payload = atom(&1u32.to_be_bytes(), &atom(b"data", &data_payload));
+        ilst_payload.truncate(ilst_payload.len());
+        let mut meta_payload = vec![0u8; 4];
+        meta_payload.extend_from_slice(&hdlr(b"mdta"));
+        meta_payload.extend_from_slice(&atom(b"keys", &keys_payload));
+        meta_payload.extend_from_slice(&atom(b"ilst", &ilst_payload));
+        let mut moov_payload = hdlr(b"mdir");
+        moov_payload.extend_from_slice(&atom(b"meta", &meta_payload));
+        let mut file = atom(b"ftyp", &ftyp_payload);
+        file.extend_from_slice(&atom(b"moov", &moov_payload));
+
+        let root = temp_dir("avif-classify");
+        fs::write(root.join("comfy.avif"), &file).unwrap();
+        let snapshot = snapshot(&root, Some(Category::ComfyUI)).unwrap();
+        assert_eq!(snapshot.files[0].verdict, Verdict::KeepCorrect);
         fs::remove_dir_all(root).unwrap();
     }
 

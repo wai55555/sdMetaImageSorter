@@ -36,13 +36,16 @@
 - **A1111 形式本文の自己申告**: 設定行（最後の `Steps: ` 開始行）の末尾側に
   `, Version: ComfyUI` がある本文は、ComfyUI 保存ノードの出力として ComfyUI と判定します
   （本物の A1111 は `Version: v1.10.1` のような版数を書くため）。同一本文から立つ WebUI 側の
-  シグナルは抑制します。EXIF `Make` / `Model` / `ImageDescription` の `workflow:` / `prompt:`
-  JSON（構造検証を通るもの）も ComfyUI の証拠として扱います。
+  シグナルは抑制します。EXIF `Make` / `Model` / `ImageDescription` の `workflow:{...}` /
+  `prompt:{...}`（大文字接頭辞＋空白も可）、または接頭辞なしの生 JSON が ComfyUI 構造検証を
+  通る場合も ComfyUI の証拠として扱います。
 - 弱い証拠（本文の部分一致、Stealth の存在、Trailing／未証明レコード、COM 片方マーカー）は
   **同じ方向の異なる種類が 2 つ以上**揃ったときだけ確定に使います。単独では仕分けません。
-- **分類に使わない担体**（EXIF `Make`／`Artist`／`XPComment`、IPTC Caption、XMP `title`／
+- **分類に使わない担体**（EXIF `Artist`／`XPComment`、IPTC Caption、XMP `title`／
   `description`、PNG `Title`／`Source`）は `doc/inventory-261127.md` に棚卸しとして固定して
   います。将来これらを使う場合は値検証を設計してからにしてください。
+  EXIF `Make` は `workflow:` / `prompt:` の接頭辞付き JSON か、接頭辞なしの ComfyUI 構造 JSON
+  である場合に限り分類に使います（値検証を伴うため棚卸し対象外）。
 - **C2PA は未実装**です（`Source::C2pa` は予約のみ）。C2PA の生成宣言だけを持つ画像は
   どのフォルダにも仕分けられません（既知の制限）。
 - **16MB 上限**: fast_meta は EXIF／XMP パケットが 16MB を超えると「その担体が 0 件」に

@@ -233,7 +233,7 @@ pub struct ClassifierSink {
     /// 証明済みレコードだけの複合では確定させない（unproven 弱票が加わったときのみ効く）。
     weak_comfy_recorded: bool,
     // ---- AV（動画・音声）----
-    /// AV レコードの分類経路。既定は無効（sd_meta_cleanup は現行挙動のまま）。
+    /// AV レコードの分類経路。既定は無効（sd_meta_cleanup は `.avif` のときだけ有効化する）。
     av: bool,
     /// AV レコードの unproven 弱票（方向別の種類ID集合。順序に依存しない）。
     av_weak_webui: BTreeSet<&'static str>,
@@ -542,9 +542,12 @@ impl ClassifierSink {
                     let declares_comfy = declares_comfyui_version(body, VersionWindow::Tail);
                     if unproven {
                         // unproven は弱票のみ。Version 自己申告は ComfyUI 方向の新しい種類とし、
-                        // 同一本文から両方向の票は立てない。
+                        // sui 含有時の SwarmUI 票は証明済み経路と同じく併存させる。
                         if declares_comfy {
                             self.weak_vote(Dir::Comfy, "version_comfyui");
+                            if has_sui {
+                                self.weak_vote(Dir::Swarm, "sui_image_params");
+                            }
                         } else if has_sui {
                             self.weak_vote(Dir::Swarm, "sui_image_params");
                         } else {
@@ -610,7 +613,7 @@ impl ClassifierSink {
                 }
             }
             "digitalsourcetype" => {
-                if contains_ignore_ascii_case(body, b"trainedAlgorithmicMedia") {
+                if is_trained_algorithmic_media(body) {
                     self.raise(unproven, Dir::WebUI, "digitalsourcetype");
                 }
             }
@@ -744,7 +747,10 @@ impl ClassifierSink {
                 }
                 if contains_bytes(limited_bytes(body, TEXT_SCAN_LIMIT), b"\"workflow\"") {
                     if unproven {
-                        self.weak_vote(Dir::Comfy, "comfy_recorded");
+                        // 1 レコードから同方向へは最大 1 票（Version 自己申告を優先する）。
+                        if !declares_comfy {
+                            self.weak_vote(Dir::Comfy, "comfy_recorded");
+                        }
                     } else {
                         self.weak_comfy_recorded = true;
                     }
@@ -759,22 +765,9 @@ impl ClassifierSink {
                     self.observe_av_comment(body, false);
                 }
             }
-            "ImageDescription" => {
-                if is_comfy_prefixed_json(body) {
-                    // REQ-EXIF-01 相当は画像担体に限るため、ここでは Version 自己申告のみ扱う。
-                    if declares_comfyui_version(body, VersionWindow::Head) {
-                        if unproven {
-                            self.weak_vote(Dir::Comfy, "version_comfyui");
-                        } else {
-                            self.comfy_strong = true;
-                        }
-                    } else {
-                        self.observe_av_comment(body, unproven);
-                    }
-                } else {
-                    self.observe_av_comment(body, unproven);
-                }
-            }
+            // REQ-EXIF-01 の接頭辞 JSON は画像担体に限るため、ここでは Version 自己申告と
+            // 本文マーカーだけを見る（observe_av_comment 内で Version を先に判定する）。
+            "ImageDescription" => self.observe_av_comment(body, unproven),
             "Comment" => {
                 if is_novelai_json(body) {
                     if unproven {
@@ -984,36 +977,48 @@ enum VersionWindow {
 /// `, Version: ` の値（前後の空白・`\r`・NUL を除去）が `ComfyUI` と完全一致する
 /// 場合だけ検出とする。表記揺れ（空白なし・版数併記・小文字）は受けない。
 fn declares_comfyui_version(body: &str, window: VersionWindow) -> bool {
-    let bytes = match window {
-        VersionWindow::Head => limited_bytes(body, TEXT_SCAN_LIMIT),
-        VersionWindow::Tail => tail_bytes(body, TEXT_SCAN_LIMIT),
-        VersionWindow::Whole => body.as_bytes(),
+    // (窓, 先頭が行頭か, 窓の終端で本文を切っているか)
+    let (bytes, first_line_complete, cut_at_end) = match window {
+        VersionWindow::Head => {
+            let bytes = limited_bytes(body, TEXT_SCAN_LIMIT);
+            (bytes, true, bytes.len() < body.len())
+        }
+        VersionWindow::Tail => tail_window(body, TEXT_SCAN_LIMIT),
+        VersionWindow::Whole => (body.as_bytes(), true, false),
     };
-    // 末尾窓は先頭が行の途中であり得るため、最初の改行より後ろから行頭を数える。
-    let mut index = if window == VersionWindow::Tail {
+    // 窓の先頭が行の途中のときだけ、その部分行を捨てる。
+    let mut index = if first_line_complete {
+        0
+    } else {
         match bytes.iter().position(|&byte| byte == b'\n') {
             Some(newline) => newline + 1,
             None => return false,
         }
-    } else {
-        0
     };
-    let mut setting_line: Option<&[u8]> = None;
+    // 設定行と、それが窓の最終行かどうか（窓末尾で切れていないか）を記録する。
+    let mut setting_line: Option<(&[u8], bool)> = None;
     while index < bytes.len() {
         let line_end = bytes[index..]
             .iter()
             .position(|&byte| byte == b'\n')
             .map(|offset| index + offset)
             .unwrap_or(bytes.len());
+        let terminated = line_end < bytes.len();
         let line = strip_line_end(&bytes[index..line_end]);
         if line.starts_with(b"Steps: ") {
-            setting_line = Some(line);
+            setting_line = Some((line, !terminated));
         }
         index = line_end + 1;
     }
-    let Some(line) = setting_line else {
+    let Some((line, unterminated_tail)) = setting_line else {
         return false;
     };
+    // 窓の終端で本文を切っている場合、窓末尾の未終端行は値が途中で切れている可能性が
+    // あるため判定しない（例: `Version: ComfyUI v0.3` が `Version: ComfyUI` の直後で切れる）。
+    // 末尾窓の終端は本文の終端なので、未終端でも完全な行として扱う。
+    if cut_at_end && unterminated_tail {
+        return false;
+    }
     // 設定行内で最後に現れる `, Version: ` を探す。
     const MARKER: &[u8] = b", Version: ";
     let mut value_start = None;
@@ -1060,16 +1065,19 @@ fn trim_value_bytes(value: &[u8]) -> &[u8] {
 }
 
 /// 本文の末尾 `limit` バイト（文字境界を壊さない範囲で）。
-fn tail_bytes(text: &str, limit: usize) -> &[u8] {
+/// 末尾窓。戻り値は (窓, 窓の先頭が行頭か, 窓の終端で本文を切っているか)。
+fn tail_window(text: &str, limit: usize) -> (&[u8], bool, bool) {
     let bytes = text.as_bytes();
     if bytes.len() <= limit {
-        return bytes;
+        return (bytes, true, false);
     }
     let mut start = bytes.len() - limit;
     while start < bytes.len() && (bytes[start] & 0xC0) == 0x80 {
         start += 1;
     }
-    &bytes[start..]
+    // 窓の直前が改行なら、窓の先頭は設定行の行頭に一致している。
+    let at_line_start = start > 0 && bytes[start - 1] == b'\n';
+    (&bytes[start..], at_line_start, false)
 }
 
 /// §REQ-DST-01: `trainedAlgorithmicMedia` の完全一致判定。
@@ -1077,12 +1085,16 @@ fn tail_bytes(text: &str, limit: usize) -> &[u8] {
 /// 値を trim し末尾スラッシュを除いたうえで `trainedAlgorithmicMedia` と完全一致するか、
 /// `/trainedAlgorithmicMedia` で終わる場合だけ真（大小文字を区別しない）。
 fn is_trained_algorithmic_media(body: &str) -> bool {
+    const NAME: &[u8] = b"trainedAlgorithmicMedia";
     let trimmed = body.trim().trim_end_matches('/');
-    if trimmed.eq_ignore_ascii_case("trainedAlgorithmicMedia") {
-        return true;
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == NAME.len() {
+        return bytes.eq_ignore_ascii_case(NAME);
     }
-    let lower = trimmed.to_ascii_lowercase();
-    lower.ends_with("/trainedalgorithmicmedia")
+    // `/trainedAlgorithmicMedia` 終端（小文字化コピーを作らずに判定する）。
+    bytes.len() > NAME.len()
+        && bytes[bytes.len() - NAME.len() - 1] == b'/'
+        && bytes[bytes.len() - NAME.len()..].eq_ignore_ascii_case(NAME)
 }
 
 /// REQ-EXIF-01: `workflow:` / `prompt:` 接頭辞（または接頭辞なし）の JSON が
@@ -1789,7 +1801,7 @@ mod tests {
             av(Source::MatroskaTag, "{}", "WORKFLOW"),
             av(Source::FlacComment, "a cat\nNegative prompt: blur\nSteps: 20", "comment"),
             av_detail(Source::Mp4Xmp, "{}", "prompt", AV_FALLBACK_UNPROVEN),
-            av_detail(Source::Mp4Xmp, "{}", "workflow", AV_FALLBACK_UNPROVEN),
+            av_detail(Source::Mp4Xmp, "\"workflow\"", "UserComment", AV_FALLBACK_UNPROVEN),
         ];
         let mut sink = ClassifierSink::default();
         for record in &records {
@@ -2381,6 +2393,107 @@ mod tests {
                 Source::Mp4Xmp,
                 "http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia/",
                 "DigitalSourceType"
+            )]),
+            TargetType::WebUI
+        );
+    }
+
+
+    #[test]
+    fn version_window_handles_alignment_and_truncation() {
+        // 本文 1 行（改行なし）の先頭が設定行でも検出する（末尾窓を使う parameters）。
+        assert_eq!(
+            classify(&[png("A1111", "Steps: 20, Version: ComfyUI", "parameters")]),
+            TargetType::ComfyUI
+        );
+        // 末尾窓の開始位置がちょうど設定行の行頭に一致する場合も検出する。
+        let mut setting = String::from("Steps: 20, Version: ComfyUI, Pad: ");
+        setting.push_str(&"x".repeat(TEXT_SCAN_LIMIT - setting.len()));
+        assert_eq!(setting.len(), TEXT_SCAN_LIMIT);
+        let exact = format!("{}\n{}", "p".repeat(11), setting);
+        let owned = [record_owned(Source::PngText, "Stable Diffusion (A1111)", exact, Some("parameters"))];
+        assert_eq!(classify(&owned), TargetType::ComfyUI);
+
+        // 先頭窓の終端で値が切れる場合（`ComfyUI v0.3` の直後で切れる）は検出しない。
+        let head_line = "Steps: 20, Version: ComfyUI";
+        let mut body = "y".repeat(TEXT_SCAN_LIMIT - 1 - head_line.len());
+        body.push('\n');
+        body.push_str(head_line);
+        body.push_str(" v0.3");
+        assert_eq!(body.as_bytes()[TEXT_SCAN_LIMIT - 1], b'I');
+        let owned = [record_owned(Source::JpegExif, "EXIF UserComment", body, Some("UserComment"))];
+        assert_eq!(classify(&owned), TargetType::None);
+    }
+
+    #[test]
+    fn version_value_terminated_by_nul_padding_is_detected() {
+        let body = format!("{}\0\0\0", COMFY_A1111.replace(", Hashes: {\"model\": \"abc\"}", ", Hashes: {}, Version: ComfyUI"));
+        let owned = [record_owned(Source::JpegExif, "EXIF UserComment", body, Some("UserComment"))];
+        assert_eq!(classify(&owned), TargetType::ComfyUI);
+    }
+
+    #[test]
+    fn exif_json_carriers_are_each_sufficient_alone() {
+        let workflow = "{\"nodes\":[],\"links\":[]}";
+        let prompt = "{\"1\":{\"class_type\":\"KSampler\"}}";
+        for (keyword, body) in [
+            ("Make", format!("workflow:{}", workflow)),
+            ("Model", format!("prompt: {}", prompt)),
+            ("ImageDescription", workflow.to_string()),
+        ] {
+            let owned = [record_owned(Source::JpegExif, "EXIF", body, Some(keyword))];
+            assert_eq!(classify(&owned), TargetType::ComfyUI, "{keyword}");
+        }
+    }
+
+    #[test]
+    fn version_comfyui_beats_the_novelai_pack_only_when_present() {
+        let pack = "{\"Comment\":\"{}\",\"Description\":\"a cat\"}";
+        // Version 無しの対照: パックのみなら NovelAI。
+        assert_eq!(
+            classify(&[record(Source::JpegExif, "EXIF UserComment", pack, Some("UserComment"))]),
+            TargetType::NovelAI
+        );
+        let with_version = format!("{}\nSteps: 20, Version: ComfyUI", pack);
+        let owned = [record_owned(Source::JpegExif, "EXIF UserComment", with_version, Some("UserComment"))];
+        assert_eq!(classify(&owned), TargetType::ComfyUI);
+    }
+
+    #[test]
+    fn unproven_version_vote_is_not_merged_with_comfy_recorded() {
+        // 1 レコードに Version と "workflow" 文字列が同居しても ComfyUI 方向は 1 票。
+        let both = format!("{}\n\"workflow\"", COMFY_A1111);
+        assert_eq!(
+            classify_av(&[av_detail(Source::Mp4Xmp, &both, "UserComment", AV_FALLBACK_UNPROVEN)]),
+            TargetType::None
+        );
+        // 別レコードなら kinds が異なるため 2 票で確定する（既存種に畳まれていない）。
+        assert_eq!(
+            classify_av(&[
+                av_detail(Source::Mp4Meta, COMFY_A1111, "parameters", AV_FALLBACK_UNPROVEN),
+                av_detail(Source::Mp4Xmp, "\"workflow\"", "UserComment", AV_FALLBACK_UNPROVEN),
+            ]),
+            TargetType::ComfyUI
+        );
+    }
+
+    #[test]
+    fn av_digital_source_type_requires_an_exact_match_on_the_non_xmp_path() {
+        // Mp4Meta（非 XMP）でも合成宣言は拾わない。
+        assert_eq!(
+            classify_av(&[av(
+                Source::Mp4Meta,
+                "http://cv.iptc.org/newscodes/digitalsourcetype/compositeWithTrainedAlgorithmicMedia",
+                "digitalsourcetype"
+            )]),
+            TargetType::None
+        );
+        // 完全一致・末尾一致は WebUI。
+        assert_eq!(
+            classify_av(&[av(
+                Source::Mp4Meta,
+                "http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia",
+                "digitalsourcetype"
             )]),
             TargetType::WebUI
         );
