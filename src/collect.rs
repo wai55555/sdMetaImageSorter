@@ -11,12 +11,21 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::{is_current_output_name, is_supported_image_path, legacy_target_name, Args, Transfer};
+use crate::media::is_supported_media_path;
+use crate::{is_current_output_name, legacy_target_name, Args, Transfer};
+
+/// 収集した 1 ファイル。`display` は入力表記（拡張子判定・重複表示用）、
+/// `real` は実パス（スキャン・移動・重複排除の基準）。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CollectedFile {
+    pub display: PathBuf,
+    pub real: PathBuf,
+}
 
 pub struct Collector<'a> {
     args: &'a Args,
     visited_dirs: HashSet<PathBuf>,
-    collected: Vec<PathBuf>,
+    collected: Vec<CollectedFile>,
     /// 存在しない等、入力そのもののエラー（処理前件数。REQ-COL-03）。
     pub input_errors: usize,
     /// 走査中・移行中のエラー（処理前件数。REQ-COL-07）。
@@ -71,15 +80,37 @@ impl<'a> Collector<'a> {
     /// REQ-COL-05: 直接指定されたファイルにも、走査と同じ拡張子フィルタと
     /// 出力フォルダ除外を適用する。
     fn collect_direct_file(&mut self, path: &Path) {
-        if is_supported_image_path(path) && !has_output_folder_ancestor(path, self.args) {
-            self.collected.push(path.to_path_buf());
+        let real = match fs::canonicalize(path) {
+            Ok(real) => real,
+            Err(error) => {
+                self.record_collection_error(path, &format!("Canonicalize failed: {}", error));
+                self.excluded += 1;
+                return;
+            }
+        };
+        if is_supported_media_path(path) && !has_output_folder_ancestor(&real, self.args) {
+            self.collected.push(CollectedFile {
+                display: path.to_path_buf(),
+                real,
+            });
         } else {
             self.excluded += 1;
         }
     }
 
     fn walk_dir(&mut self, dir: &Path, via_link: bool) {
-        // 出力フォルダと旧出力フォルダの配下は走査しない。
+        // 出力フォルダ（15 名）と旧出力フォルダの配下は走査しない。
+        match fs::canonicalize(dir) {
+            Ok(real) => {
+                if has_output_folder_ancestor(&real, self.args) {
+                    return;
+                }
+            }
+            Err(error) => {
+                self.record_collection_error(dir, &format!("Canonicalize failed: {}", error));
+                return;
+            }
+        }
         if let Some(name) = dir.file_name().map(|name| name.to_string_lossy()) {
             if let Some(target_name) = legacy_target_name(&name, self.args) {
                 if !name.eq_ignore_ascii_case(target_name) {
@@ -151,9 +182,17 @@ impl<'a> Collector<'a> {
                         self.walk_dir(&path, true);
                     }
                     Ok(metadata) if metadata.is_file() => {
-                        if is_supported_image_path(&path) {
-                            self.links_followed += 1;
-                            self.collected.push(path);
+                        if is_supported_media_path(&path) {
+                            match fs::canonicalize(&path) {
+                                Ok(real) => {
+                                    self.links_followed += 1;
+                                    self.collected.push(CollectedFile { display: path, real });
+                                }
+                                Err(error) => self.record_collection_error(
+                                    &path,
+                                    &format!("Canonicalize failed: {}", error),
+                                ),
+                            }
                         }
                     }
                     Ok(_) => {}
@@ -166,8 +205,12 @@ impl<'a> Collector<'a> {
                 }
             } else if file_type.is_dir() {
                 self.walk_dir(&path, false);
-            } else if file_type.is_file() && is_supported_image_path(&path) {
-                self.collected.push(path);
+            } else if file_type.is_file() && is_supported_media_path(&path) {
+                match fs::canonicalize(&path) {
+                    Ok(real) => self.collected.push(CollectedFile { display: path, real }),
+                    Err(error) => self
+                        .record_collection_error(&path, &format!("Canonicalize failed: {}", error)),
+                }
             }
         }
     }
@@ -179,32 +222,25 @@ impl<'a> Collector<'a> {
 
     /// REQ-COL-02: 実パスで重複排除し、決定的な順序（実パス順）で返す。
     /// 戻り値は (処理対象, 重複除去件数)。
-    pub fn finish(&mut self) -> (Vec<PathBuf>, usize) {
-        self.collected.sort();
+    pub fn finish(&mut self) -> (Vec<CollectedFile>, usize) {
+        self.collected.sort_by(|left, right| left.real.cmp(&right.real));
         let mut seen = HashSet::new();
         let mut files = Vec::with_capacity(self.collected.len());
         let mut duplicates = 0usize;
-        for path in std::mem::take(&mut self.collected) {
-            match fs::canonicalize(&path) {
-                Ok(real) => {
-                    if seen.insert(real) {
-                        files.push(path);
-                    } else {
-                        duplicates += 1;
-                    }
-                }
-                Err(error) => {
-                    self.record_collection_error(&path, &format!("Canonicalize failed: {}", error));
-                }
+        for file in std::mem::take(&mut self.collected) {
+            if seen.insert(file.real.clone()) {
+                files.push(file);
+            } else {
+                duplicates += 1;
             }
         }
         (files, duplicates)
     }
 }
 
-/// 直接指定ファイルが出力フォルダ（現行または旧名）の配下にあるか。
-fn has_output_folder_ancestor(path: &Path, args: &Args) -> bool {
-    path.ancestors().skip(1).any(|ancestor| {
+/// 実パスが出力フォルダ（派生 15 名）または旧名の配下にあるか。
+fn has_output_folder_ancestor(real: &Path, args: &Args) -> bool {
+    real.ancestors().skip(1).any(|ancestor| {
         ancestor
             .file_name()
             .map(|name| name.to_string_lossy())
@@ -604,7 +640,7 @@ mod tests {
         let (files, _) = collector.finish();
 
         // 循環していても走査は終了し、実ファイルは重複除去される。
-        assert!(files.iter().any(|path| path.ends_with("a/image.png")));
+        assert!(files.iter().any(|file| file.real.ends_with("a/image.png")));
         if cycle_created {
             assert!(collector.links_followed >= 1);
             assert!(collector.links_skipped >= 1);
@@ -673,7 +709,10 @@ fn t27_direct_file_filters_output_folders_and_extensions() {
     let (files, _) = collector.finish();
 
     assert_eq!(collector.excluded, 2);
-    assert_eq!(files, vec![root.join("ok.png")]);
+    assert_eq!(
+        files.iter().map(|file| file.display.clone()).collect::<Vec<_>>(),
+        vec![root.join("ok.png")]
+    );
     let _ = fs::remove_dir_all(root);
 }
 
