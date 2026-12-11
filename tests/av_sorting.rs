@@ -664,3 +664,71 @@ fn a_direct_file_inside_the_legacy_folder_is_migrated_then_excluded() {
     // 移行は実行されている。
     assert!(dir.path.join("webui_img/inner.png").is_file(), "{out}");
 }
+
+/// 未完でも分類が付かないファイルは SkippedNoMetadata に計上し、未完件数にも数える。
+#[test]
+fn incomplete_file_without_classification_is_counted_as_skipped() {
+    let dir = TempDir::new();
+    // 生成キーを持たない未完 FLAC（レコードは空、完了フラグ無しで末尾）。
+    fs::write(dir.path.join("anonymous.flac"), flac_truncated_comments(&[])).unwrap();
+
+    let output = run(&[&dir.path.to_string_lossy()]);
+    let out = stdout(&output);
+    let err = stderr(&output);
+    // 未完は終了コードに影響しない。
+    assert!(output.status.success(), "{out}{err}");
+    assert!(out.contains("Found 1 files."), "{out}");
+    assert!(out.contains("Incomplete scans: 1"), "{out}");
+    assert!(out.contains("  -> Skipped (no metadata): 1"), "{out}");
+    assert!(out.contains("  -> Errors: 0"), "{out}");
+}
+
+/// 未完でも分類が確定し、戻し先に同名がある場合は DestConflict に計上し、未完件数にも数える。
+#[test]
+fn incomplete_file_with_a_destination_conflict_is_counted() {
+    let dir = TempDir::new();
+    let destination = dir.path.join("comfyui_audio");
+    fs::create_dir_all(&destination).unwrap();
+    // 戻し先に同名のファイルを先に置いて衝突させる。
+    fs::write(destination.join("broken.flac"), b"existing").unwrap();
+    fs::write(
+        dir.path.join("broken.flac"),
+        flac_truncated_comments(&["prompt={\"1\":{\"class_type\":\"KSampler\"}}"]),
+    )
+    .unwrap();
+
+    let output = run(&[&dir.path.to_string_lossy()]);
+    let out = stdout(&output);
+    let err = stderr(&output);
+    // 衝突はスキップ扱い（終了コードは 0）。
+    assert!(output.status.success(), "{out}{err}");
+    assert!(out.contains("Incomplete scans: 1"), "{out}");
+    assert!(out.contains("  -> Skipped (dest conflict): 1"), "{out}");
+    assert!(out.contains("  -> Skipped (no metadata): 0"), "{out}");
+    // 既存ファイルは上書きされない。
+    assert_eq!(fs::read(destination.join("broken.flac")).unwrap(), b"existing");
+}
+
+/// 未完でも分類が確定し、仕分け先フォルダを作れない場合は DestUnavailable に計上し、
+/// 未完件数にも数える（終了コードは 1）。
+#[test]
+fn incomplete_file_with_an_unavailable_destination_is_counted() {
+    let dir = TempDir::new();
+    // 仕分け先と同名のファイルを置き、フォルダ作成を失敗させる。
+    fs::write(dir.path.join("comfyui_audio"), b"not a directory").unwrap();
+    fs::write(
+        dir.path.join("broken.flac"),
+        flac_truncated_comments(&["prompt={\"1\":{\"class_type\":\"KSampler\"}}"]),
+    )
+    .unwrap();
+
+    let output = run(&[&dir.path.to_string_lossy()]);
+    let out = stdout(&output);
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{out}{err}");
+    assert!(out.contains("Incomplete scans: 1"), "{out}");
+    assert!(out.contains("  -> Dest unavailable: 1"), "{out}");
+    assert!(out.contains("  -> Errors: 0"), "{out}");
+    // ファイルは動かず、元の場所に残る。
+    assert!(dir.path.join("broken.flac").is_file());
+}
