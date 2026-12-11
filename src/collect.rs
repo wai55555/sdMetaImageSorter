@@ -11,12 +11,24 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::{is_current_output_name, is_supported_image_path, legacy_target_name, Args, Transfer};
+use crate::media::is_supported_media_path;
+use crate::{is_current_output_name, legacy_target_name, Args, Transfer};
+
+/// 収集した 1 ファイル。`display` は入力表記（拡張子判定・重複表示用）、
+/// `real` は実パス（スキャン・移動・重複排除の基準）。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CollectedFile {
+    pub display: PathBuf,
+    pub real: PathBuf,
+}
 
 pub struct Collector<'a> {
     args: &'a Args,
     visited_dirs: HashSet<PathBuf>,
-    collected: Vec<PathBuf>,
+    /// 移行した旧フォルダの実パス（小文字化した表記）。別名リンクや古い一覧からの
+    /// 二重到達を判別するために使う。
+    migrated_sources: HashSet<String>,
+    collected: Vec<CollectedFile>,
     /// 存在しない等、入力そのもののエラー（処理前件数。REQ-COL-03）。
     pub input_errors: usize,
     /// 走査中・移行中のエラー（処理前件数。REQ-COL-07）。
@@ -34,6 +46,7 @@ impl<'a> Collector<'a> {
         Self {
             args,
             visited_dirs: HashSet::new(),
+            migrated_sources: HashSet::new(),
             collected: Vec::new(),
             input_errors: 0,
             collection_errors: 0,
@@ -44,18 +57,81 @@ impl<'a> Collector<'a> {
     }
 
     /// 1 つの入力（フォルダまたはファイル）を収集する。
+    ///
+    /// 除外判定は移行より前に置く（派生フォルダ配下の指定で移行副作用を起こさない）。
     pub fn collect_input(&mut self, input: &Path) {
+        let real = match fs::canonicalize(input) {
+            Ok(real) => real,
+            Err(error) => {
+                self.record_collection_error(input, &format!("Canonicalize failed: {}", error));
+                return;
+            }
+        };
+
         if input.is_dir() {
+            // 祖先（自身は除く）に出力名・旧名があれば除外する（移行もしない）。
+            if has_output_folder_ancestor(&real, self.args) {
+                self.excluded += 1;
+                return;
+            }
+            let own = real_name(&real);
+            if own.as_deref().is_some_and(|name| is_current_output_name(name, self.args)) {
+                // 派生名フォルダ自体の指定は処理しない。
+                self.excluded += 1;
+                return;
+            }
+            if own
+                .as_deref()
+                .is_some_and(|name| is_legacy_output_name(name, self.args))
+            {
+                // 旧フォルダ自体の指定は移行してから除外する（中身は仕分けない）。
+                match prepare_folder_input(&real, self.args) {
+                    Ok((_, migrated)) => {
+                        self.record_migrated(migrated);
+                        self.excluded += 1;
+                    }
+                    Err(error) => {
+                        eprintln!("[ERROR] Could not migrate existing output folders: {}", error);
+                        std::process::exit(1);
+                    }
+                }
+                return;
+            }
             // フォルダ指定時の移行範囲と挙動は現行どおり（REQ-COL-04）。
-            match prepare_folder_input(input, self.args) {
-                Ok(path) => self.walk_dir(&path, false),
+            match prepare_folder_input(&real, self.args) {
+                Ok((path, migrated)) => {
+                    self.record_migrated(migrated);
+                    self.walk_dir(&path, false);
+                }
                 Err(error) => {
                     eprintln!("[ERROR] Could not migrate existing output folders: {}", error);
                     std::process::exit(1);
                 }
             }
         } else if input.is_file() {
-            let (path, warning) = prepare_file_input(input, self.args);
+            // 除外を移行より先に判定する。旧名 webui_image 配下は移行してから除外し、
+            // 派生名（仕分け先）配下は移行副作用なしで除外する。
+            if !is_supported_media_path(input) || has_derived_ancestor(&real, self.args) {
+                self.excluded += 1;
+                return;
+            }
+            if has_legacy_ancestor(&real, self.args) {
+                // 旧フォルダ内のファイルは移行してから除外する（移行の失敗は通常経路と同じ扱い）。
+                let (_, warning, migrated) = prepare_file_input(&real, self.args);
+                self.record_migrated(migrated);
+                if let Some(warning) = warning {
+                    eprintln!(
+                        "[WARN] Could not migrate existing output folders (continuing): {}",
+                        warning
+                    );
+                    self.collection_errors += 1;
+                }
+                self.excluded += 1;
+                return;
+            }
+            // 移行範囲はリンクの置き場所ではなく実パス側で判定する。
+            let (path, warning, migrated) = prepare_file_input(&real, self.args);
+            self.record_migrated(migrated);
             if let Some(warning) = warning {
                 // REQ-COL-04: 移行の失敗は指定ファイルの仕分けを中止させない。
                 eprintln!(
@@ -64,49 +140,80 @@ impl<'a> Collector<'a> {
                 );
                 self.collection_errors += 1;
             }
-            self.collect_direct_file(&path);
+            // 拡張子は入力（リンク名）で判定する。走査経路と同じ扱いに揃える。
+            let collected_real = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            self.collect_direct_file(input, &collected_real);
         }
     }
 
     /// REQ-COL-05: 直接指定されたファイルにも、走査と同じ拡張子フィルタと
     /// 出力フォルダ除外を適用する。
-    fn collect_direct_file(&mut self, path: &Path) {
-        if is_supported_image_path(path) && !has_output_folder_ancestor(path, self.args) {
-            self.collected.push(path.to_path_buf());
+    /// `display` は入力表記（拡張子判定に使う。リンクはリンク名基準）、
+    /// `real` は実パス（祖先判定・収集・移動に使う）。
+    fn collect_direct_file(&mut self, display: &Path, real: &Path) {
+        if is_supported_media_path(display) && !has_output_folder_ancestor(real, self.args) {
+            self.collected.push(CollectedFile {
+                display: display.to_path_buf(),
+                real: real.to_path_buf(),
+            });
         } else {
             self.excluded += 1;
         }
     }
 
     fn walk_dir(&mut self, dir: &Path, via_link: bool) {
-        // 出力フォルダと旧出力フォルダの配下は走査しない。
-        if let Some(name) = dir.file_name().map(|name| name.to_string_lossy()) {
-            if let Some(target_name) = legacy_target_name(&name, self.args) {
-                if !name.eq_ignore_ascii_case(target_name) {
-                    let migrated = dir
-                        .parent()
-                        .ok_or_else(|| "Legacy output folder has no parent".to_string())
-                        .and_then(|parent| migrate_legacy_directory(dir, &parent.join(target_name)));
-                    if let Err(error) = migrated {
-                        self.record_collection_error(dir, &error);
-                    }
+        // 出力フォルダ（15 名）と旧出力フォルダは、実パス基準で自身の名前と祖先名を見る
+        // （別名リンク経由で出力フォルダ自体を辿っても中身を収集しない）。
+        let real = match fs::canonicalize(dir) {
+            Ok(real) => real,
+            Err(error) => {
+                // 移行で改名された旧フォルダ（古い一覧からの二重到達）だけを素通りさせる。
+                if error.kind() == std::io::ErrorKind::NotFound && self.is_handled_source(dir) {
                     return;
                 }
+                self.record_collection_error(dir, &format!("Canonicalize failed: {}", error));
+                return;
             }
-            if is_current_output_name(&name, self.args) {
+        };
+        if has_output_folder_ancestor(&real, self.args)
+            || real_name(&real)
+                .as_deref()
+                .is_some_and(|name| is_current_output_name(name, self.args))
+        {
+            return;
+        }
+        // 旧出力フォルダは実パス側で移行する（別名リンク経由でもリンク先を移行し、
+        // リンクの置き場所ではありません）。
+        if let Some(name) = real_name(&real) {
+            if is_legacy_output_name(&name, self.args) {
+                let target_name = match legacy_target_name(&name, self.args) {
+                    Some(target_name) => target_name.to_string(),
+                    None => return,
+                };
+                let parent = match real.parent() {
+                    Some(parent) => parent,
+                    None => {
+                        self.record_collection_error(dir, "Legacy output folder has no parent");
+                        return;
+                    }
+                };
+                // 同じ旧フォルダへ別経路（別名リンク等）で再度到達した場合は再試行しない
+                // （移行失敗が二重に計上されるのを防ぐ）。
+                if self.is_handled_source(&real) {
+                    return;
+                }
+                // 成否にかかわらず、この旧フォルダは以後の二重到達として扱う。
+                self.record_migrated(vec![real.clone()]);
+                match migrate_legacy_directory(&real, &parent.join(target_name), self.args) {
+                    Ok(()) => {}
+                    Err(error) => self.record_collection_error(dir, &error),
+                }
                 return;
             }
         }
 
         // REQ-COL-01: 実パスで循環を検出する。同じ実フォルダを二度走査しない。
-        let canonical = match fs::canonicalize(dir) {
-            Ok(path) => path,
-            Err(error) => {
-                self.record_collection_error(dir, &format!("Canonicalize failed: {}", error));
-                return;
-            }
-        };
-        if !self.visited_dirs.insert(canonical) {
+        if !self.visited_dirs.insert(real.clone()) {
             if via_link {
                 self.links_skipped += 1;
             }
@@ -151,13 +258,31 @@ impl<'a> Collector<'a> {
                         self.walk_dir(&path, true);
                     }
                     Ok(metadata) if metadata.is_file() => {
-                        if is_supported_image_path(&path) {
-                            self.links_followed += 1;
-                            self.collected.push(path);
+                        if is_supported_media_path(&path) {
+                            match fs::canonicalize(&path) {
+                                Ok(real) => {
+                                    // リンク先実パスが出力名・旧名の配下なら、このリンクだけを飛ばす。
+                                    if has_output_folder_ancestor(&real, self.args) {
+                                        continue;
+                                    }
+                                    self.links_followed += 1;
+                                    self.collected.push(CollectedFile { display: path, real });
+                                }
+                                Err(error) => self.record_collection_error(
+                                    &path,
+                                    &format!("Canonicalize failed: {}", error),
+                                ),
+                            }
                         }
                     }
                     Ok(_) => {}
                     Err(error) => {
+                        // 移行で改名された旧フォルダを指す別名リンクは二重到達として素通りさせる。
+                        if error.kind() == std::io::ErrorKind::NotFound
+                            && self.link_points_at_migrated(&path)
+                        {
+                            continue;
+                        }
                         self.record_collection_error(
                             &path,
                             &format!("Follow link failed: {}", error),
@@ -166,9 +291,38 @@ impl<'a> Collector<'a> {
                 }
             } else if file_type.is_dir() {
                 self.walk_dir(&path, false);
-            } else if file_type.is_file() && is_supported_image_path(&path) {
-                self.collected.push(path);
+            } else if file_type.is_file() && is_supported_media_path(&path) {
+                match fs::canonicalize(&path) {
+                    Ok(real) => self.collected.push(CollectedFile { display: path, real }),
+                    Err(error) => self
+                        .record_collection_error(&path, &format!("Canonicalize failed: {}", error)),
+                }
             }
+        }
+    }
+
+    /// 移行を試みた旧フォルダを記録する（以後の二重到達を判別する）。
+    fn record_migrated(&mut self, sources: Vec<PathBuf>) {
+        for source in sources {
+            if let Some(key) = identity_key(&source) {
+                self.migrated_sources.insert(key);
+            }
+        }
+    }
+
+    /// 既に移行を試みた旧フォルダか。
+    fn is_handled_source(&self, path: &Path) -> bool {
+        identity_key(path)
+            .is_some_and(|key| self.migrated_sources.iter().any(|seen| keys_match(seen, &key)))
+    }
+
+    /// リンクの指す先（連鎖を辿る）が「移行を試みた旧フォルダ」か。
+    fn link_points_at_migrated(&self, link: &Path) -> bool {
+        match resolve_link(link) {
+            Some(target) => identity_key(&target).is_some_and(|key| {
+                self.migrated_sources.iter().any(|seen| keys_match(seen, &key))
+            }),
+            None => false,
         }
     }
 
@@ -179,62 +333,119 @@ impl<'a> Collector<'a> {
 
     /// REQ-COL-02: 実パスで重複排除し、決定的な順序（実パス順）で返す。
     /// 戻り値は (処理対象, 重複除去件数)。
-    pub fn finish(&mut self) -> (Vec<PathBuf>, usize) {
-        self.collected.sort();
+    pub fn finish(&mut self) -> (Vec<CollectedFile>, usize) {
+        self.collected.sort_by(|left, right| left.real.cmp(&right.real));
         let mut seen = HashSet::new();
         let mut files = Vec::with_capacity(self.collected.len());
         let mut duplicates = 0usize;
-        for path in std::mem::take(&mut self.collected) {
-            match fs::canonicalize(&path) {
-                Ok(real) => {
-                    if seen.insert(real) {
-                        files.push(path);
-                    } else {
-                        duplicates += 1;
-                    }
-                }
-                Err(error) => {
-                    self.record_collection_error(&path, &format!("Canonicalize failed: {}", error));
-                }
+        for file in std::mem::take(&mut self.collected) {
+            if seen.insert(file.real.clone()) {
+                files.push(file);
+            } else {
+                duplicates += 1;
             }
         }
         (files, duplicates)
     }
 }
 
-/// 直接指定ファイルが出力フォルダ（現行または旧名）の配下にあるか。
-fn has_output_folder_ancestor(path: &Path, args: &Args) -> bool {
-    path.ancestors().skip(1).any(|ancestor| {
-        ancestor
-            .file_name()
-            .map(|name| name.to_string_lossy())
-            .is_some_and(|name| {
-                is_current_output_name(&name, args)
-                    || legacy_target_name(&name, args)
-                        .is_some_and(|target| !name.eq_ignore_ascii_case(target))
-            })
-    })
+/// 移行対象の実パスを比較用キーにする（移行後は消えるため、移行前に取る）。
+fn source_key(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn prepare_folder_input(path: &Path, args: &Args) -> Result<PathBuf, String> {
+/// パスの同一性キー。親を実パスへ解決して末尾名を付けるため、リンク経由の到達や
+/// `.` / `..` を含む表記を吸収できる。
+fn identity_key(path: &Path) -> Option<String> {
+    let name = path.file_name()?;
+    let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty());
+    let parent_real = match parent {
+        Some(parent) => fs::canonicalize(parent).ok()?,
+        None => fs::canonicalize(".").ok()?,
+    };
+    let mut key = parent_real.to_string_lossy().into_owned();
+    if !key.ends_with(std::path::MAIN_SEPARATOR) {
+        key.push(std::path::MAIN_SEPARATOR);
+    }
+    key.push_str(&name.to_string_lossy());
+    Some(key)
+}
+
+/// 大小文字を区別しないファイルシステムでのみ畳み込み比較する。
+fn keys_match(left: &str, right: &str) -> bool {
+    left == right || (cfg!(windows) && left.eq_ignore_ascii_case(right))
+}
+
+/// リンクを辿って最終的な指す先を返す（壊れリンクでも連鎖を辿る）。
+fn resolve_link(link: &Path) -> Option<PathBuf> {
+    let mut current = link.to_path_buf();
+    for _ in 0..16 {
+        let Ok(target) = fs::read_link(&current) else {
+            return Some(current);
+        };
+        current = if target.is_absolute() {
+            target
+        } else {
+            current.parent()?.join(target)
+        };
+    }
+    None
+}
+
+/// 実パスのファイル名。
+fn real_name(real: &Path) -> Option<String> {
+    real.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+}
+
+/// 旧出力フォルダ名か（移行対象の名前）。
+fn is_legacy_output_name(name: &str, args: &Args) -> bool {
+    legacy_target_name(name, args)
+        .is_some_and(|target| !name.eq_ignore_ascii_case(target))
+}
+
+/// 実パスが出力フォルダ（派生 15 名）または旧名の配下にあるか。
+fn has_output_folder_ancestor(real: &Path, args: &Args) -> bool {
+    has_derived_ancestor(real, args) || has_legacy_ancestor(real, args)
+}
+
+/// 祖先に派生名フォルダ（15 名）があるか。
+fn has_derived_ancestor(real: &Path, args: &Args) -> bool {
+    real.ancestors()
+        .skip(1)
+        .filter_map(|ancestor| ancestor.file_name())
+        .any(|name| is_current_output_name(&name.to_string_lossy(), args))
+}
+
+/// 祖先に旧出力フォルダ名があるか。
+fn has_legacy_ancestor(real: &Path, args: &Args) -> bool {
+    real.ancestors()
+        .skip(1)
+        .filter_map(|ancestor| ancestor.file_name())
+        .any(|name| is_legacy_output_name(&name.to_string_lossy(), args))
+}
+
+fn prepare_folder_input(path: &Path, args: &Args) -> Result<(PathBuf, Vec<PathBuf>), String> {
     if let Some(name) = path.file_name().map(|name| name.to_string_lossy()) {
         if let Some(target_name) = legacy_target_name(&name, args) {
             if !name.eq_ignore_ascii_case(target_name) {
                 let parent = path.parent().ok_or("Legacy output folder has no parent")?;
                 let destination = parent.join(target_name);
-                migrate_legacy_directory(path, &destination)?;
-                migrate_legacy_output_dirs(parent, args)?;
-                return Ok(destination);
+                let source = source_key(path);
+                migrate_legacy_directory(path, &destination, args)?;
+                let mut migrated = vec![source];
+                migrated.extend(migrate_legacy_output_dirs(parent, args)?);
+                return Ok((destination, migrated));
             }
         }
     }
-    Ok(path.to_path_buf())
+    Ok((path.to_path_buf(), Vec::new()))
 }
 
 /// REQ-COL-04: 単一ファイル指定時の移行範囲は、親自身が旧フォルダである場合と、
 /// 親直下の旧フォルダに限定する。親のサブツリー全体は走査しない。
 /// 移行に失敗しても警告に留め、指定ファイルの仕分けは継続する。
-fn prepare_file_input(path: &Path, args: &Args) -> (PathBuf, Option<String>) {
+fn prepare_file_input(path: &Path, args: &Args) -> (PathBuf, Option<String>, Vec<PathBuf>) {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -247,6 +458,7 @@ fn prepare_file_input(path: &Path, args: &Args) -> (PathBuf, Option<String>) {
                     return (
                         path.to_path_buf(),
                         Some("Legacy output folder has no parent".to_string()),
+                        Vec::new(),
                     );
                 };
                 let destination = grandparent.join(target_name);
@@ -256,27 +468,30 @@ fn prepare_file_input(path: &Path, args: &Args) -> (PathBuf, Option<String>) {
                         return (
                             path.to_path_buf(),
                             Some(format!("Resolve legacy file path failed: {}", error)),
+                            Vec::new(),
                         )
                     }
                 };
-                return match migrate_legacy_directory(parent, &destination) {
-                    Ok(()) => (destination.join(relative), None),
-                    Err(error) => (path.to_path_buf(), Some(error)),
+                let source = source_key(parent);
+                return match migrate_legacy_directory(parent, &destination, args) {
+                    Ok(()) => (destination.join(relative), None, vec![source]),
+                    Err(error) => (path.to_path_buf(), Some(error), vec![source]),
                 };
             }
         }
     }
 
     match migrate_legacy_children(parent, args) {
-        Ok(()) => (path.to_path_buf(), None),
-        Err(error) => (path.to_path_buf(), Some(error)),
+        Ok(migrated) => (path.to_path_buf(), None, migrated),
+        Err(error) => (path.to_path_buf(), Some(error), Vec::new()),
     }
 }
 
 /// 親直下の旧出力フォルダだけを移行する（再帰しない）。
-fn migrate_legacy_children(parent: &Path, args: &Args) -> Result<(), String> {
+fn migrate_legacy_children(parent: &Path, args: &Args) -> Result<Vec<PathBuf>, String> {
     let entries =
         fs::read_dir(parent).map_err(|e| format!("Read directory {:?} failed: {}", parent, e))?;
+    let mut migrated = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|e| format!("Read directory entry in {:?} failed: {}", parent, e))?;
         let file_type = entry
@@ -288,26 +503,31 @@ fn migrate_legacy_children(parent: &Path, args: &Args) -> Result<(), String> {
         let name = entry.file_name().to_string_lossy().into_owned();
         if let Some(target_name) = legacy_target_name(&name, args) {
             if !name.eq_ignore_ascii_case(target_name) {
-                migrate_legacy_directory(&entry.path(), &parent.join(target_name))?;
+                let source = source_key(&entry.path());
+                migrate_legacy_directory(&entry.path(), &parent.join(target_name), args)?;
+                migrated.push(source);
             }
         }
     }
-    Ok(())
+    Ok(migrated)
 }
 
-fn migrate_legacy_output_dirs(root: &Path, args: &Args) -> Result<(), String> {
+fn migrate_legacy_output_dirs(root: &Path, args: &Args) -> Result<Vec<PathBuf>, String> {
     if let Some(name) = root.file_name().map(|name| name.to_string_lossy()) {
         if let Some(target_name) = legacy_target_name(&name, args) {
             if !name.eq_ignore_ascii_case(target_name) {
                 let parent = root.parent().ok_or("Legacy output folder has no parent")?;
-                return migrate_legacy_directory(root, &parent.join(target_name));
+                let source = source_key(root);
+                migrate_legacy_directory(root, &parent.join(target_name), args)?;
+                return Ok(vec![source]);
             }
         }
         if is_current_output_name(&name, args) {
-            return Ok(());
+            return Ok(Vec::new());
         }
     }
 
+    let mut migrated = Vec::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(parent) = pending.pop() {
         let entries = fs::read_dir(&parent)
@@ -326,48 +546,122 @@ fn migrate_legacy_output_dirs(root: &Path, args: &Args) -> Result<(), String> {
             let name = entry.file_name().to_string_lossy().into_owned();
             if let Some(target_name) = legacy_target_name(&name, args) {
                 if !name.eq_ignore_ascii_case(target_name) {
-                    migrate_legacy_directory(&child, &parent.join(target_name))?;
+                    let source = source_key(&child);
+                    migrate_legacy_directory(&child, &parent.join(target_name), args)?;
+                    migrated.push(source);
                 }
             } else if !is_current_output_name(&name, args) {
                 pending.push(child);
             }
         }
     }
-    Ok(())
+    Ok(migrated)
 }
 
-fn migrate_legacy_directory(source: &Path, destination: &Path) -> Result<(), String> {
+fn migrate_legacy_directory(
+    source: &Path,
+    destination: &Path,
+    args: &Args,
+) -> Result<(), String> {
     if source == destination {
         return Ok(());
     }
-    match fs::symlink_metadata(destination) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            fs::rename(source, destination).map_err(|e| {
-                format!(
-                    "Rename {:?} to {:?} failed: {}",
-                    source, destination, e
-                )
-            })?;
-            println!("[INFO] Renamed legacy folder {:?} -> {:?}", source, destination);
+    // 派生名フォルダを子孫に含む旧フォルダは rename せず、展開マージに倒す
+    // （派生名フォルダは旧フォルダ内に残す）。
+    let force_merge = contains_derived_child(source, args);
+    if !force_merge {
+        match fs::symlink_metadata(destination) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::rename(source, destination).map_err(|e| {
+                    format!(
+                        "Rename {:?} to {:?} failed: {}",
+                        source, destination, e
+                    )
+                })?;
+                println!("[INFO] Renamed legacy folder {:?} -> {:?}", source, destination);
+                return Ok(());
+            }
+            Err(e) => return Err(format!("Inspect destination {:?} failed: {}", destination, e)),
+            Ok(metadata) if metadata.file_type().is_dir() => {}
+            Ok(_) => {
+                return Err(format!(
+                    "Migration destination exists and is not a directory: {:?}",
+                    destination
+                ))
+            }
         }
-        Err(e) => return Err(format!("Inspect destination {:?} failed: {}", destination, e)),
-        Ok(metadata) if metadata.file_type().is_dir() => {
-            merge_legacy_directory_contents(source, destination)?;
-            fs::remove_dir(source)
-                .map_err(|e| format!("Remove migrated legacy folder {:?} failed: {}", source, e))?;
-            println!("[INFO] Merged legacy folder {:?} into {:?}", source, destination);
-        }
-        Ok(_) => {
-            return Err(format!(
-                "Migration destination exists and is not a directory: {:?}",
-                destination
-            ))
-        }
+    }
+    if fs::symlink_metadata(destination).is_err() {
+        fs::create_dir(destination).map_err(|e| {
+            format!(
+                "Create migration destination {:?} failed: {}",
+                destination, e
+            )
+        })?;
+    }
+    merge_legacy_directory_contents(source, destination, args)?;
+    // 派生名フォルダなどが残ると旧フォルダは空にならない。残置を許容する。
+    match fs::remove_dir(source) {
+        Ok(()) => println!("[INFO] Merged legacy folder {:?} into {:?}", source, destination),
+        Err(e) => println!(
+            "[INFO] Merged legacy folder {:?} into {:?} (kept: {})",
+            source, destination, e
+        ),
     }
     Ok(())
 }
 
-fn merge_legacy_directory_contents(source: &Path, destination: &Path) -> Result<(), String> {
+/// 子孫（直下に限らない）に派生名フォルダ（15 名）を含むか。
+fn contains_derived_child(source: &Path, args: &Args) -> bool {
+    fn walk(directory: &Path, args: &Args, depth: usize) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        let Ok(entries) = fs::read_dir(directory) else {
+            return false;
+        };
+        for entry in entries.filter_map(|entry| entry.ok()) {
+            let file_type = match entry.file_type() {
+                Ok(file_type) => file_type,
+                Err(_) => continue,
+            };
+            if is_current_output_name(&entry.file_name().to_string_lossy(), args)
+                && (file_type.is_dir()
+                    || (file_type.is_symlink()
+                        && fs::metadata(entry.path())
+                            .map(|metadata| metadata.is_dir())
+                            .unwrap_or(false)))
+            {
+                return true;
+            }
+            if file_type.is_symlink() {
+                let target_is_dir = fs::metadata(entry.path())
+                    .map(|metadata| metadata.is_dir())
+                    .unwrap_or(false);
+                if target_is_dir
+                    && fs::canonicalize(entry.path())
+                        .ok()
+                        .and_then(|real| real_name(&real))
+                        .is_some_and(|name| is_current_output_name(&name, args))
+                {
+                    return true;
+                }
+                continue;
+            }
+            if file_type.is_dir() && walk(&entry.path(), args, depth + 1) {
+                return true;
+            }
+        }
+        false
+    }
+    walk(source, args, 0)
+}
+
+fn merge_legacy_directory_contents(
+    source: &Path,
+    destination: &Path,
+    args: &Args,
+) -> Result<(), String> {
     let entries =
         fs::read_dir(source).map_err(|e| format!("Read legacy folder {:?} failed: {}", source, e))?;
     for entry in entries {
@@ -378,6 +672,29 @@ fn merge_legacy_directory_contents(source: &Path, destination: &Path) -> Result<
         let source_type = entry
             .file_type()
             .map_err(|e| format!("Read file type for {:?} failed: {}", source_entry, e))?;
+        // 派生名フォルダ（動画・音声などの仕分け先）は移行せず旧フォルダ内に残す。
+        // リンク越しに派生名フォルダを指す場合も動かさない。
+        // 派生名と同名の「通常ファイル」は移行対象に戻す。
+        let entry_name = entry.file_name().to_string_lossy().into_owned();
+        let is_directory_like = source_type.is_dir()
+            || (source_type.is_symlink()
+                && fs::metadata(source_entry.as_path())
+                    .map(|metadata| metadata.is_dir())
+                    .unwrap_or(false));
+        if is_directory_like && is_current_output_name(&entry_name, args) {
+            continue;
+        }
+        if source_type.is_symlink()
+            && fs::metadata(source_entry.as_path())
+                .map(|metadata| metadata.is_dir())
+                .unwrap_or(false)
+            && fs::canonicalize(source_entry.as_path())
+                .ok()
+                .and_then(|real| real_name(&real))
+                .is_some_and(|name| is_current_output_name(&name, args))
+        {
+            continue;
+        }
         let destination_metadata = match fs::symlink_metadata(&destination_entry) {
             Ok(metadata) => Some(metadata),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -389,13 +706,13 @@ fn merge_legacy_directory_contents(source: &Path, destination: &Path) -> Result<
                 .as_ref()
                 .is_some_and(|m| m.file_type().is_dir())
         {
-            merge_legacy_directory_contents(&source_entry, &destination_entry)?;
-            fs::remove_dir(&source_entry)
-                .map_err(|e| format!("Remove merged directory {:?} failed: {}", source_entry, e))?;
+            merge_legacy_directory_contents(&source_entry, &destination_entry, args)?;
+            // 派生名フォルダなどが残って空にならない中間フォルダの存続を許容する。
+            let _ = fs::remove_dir(&source_entry);
         } else if destination_metadata.is_none() {
             if source_type.is_file() {
                 if !transfer_for_migration(&source_entry, &destination_entry, false)? {
-                    move_legacy_conflict(&source_entry, destination, &entry.file_name())?;
+                    move_legacy_conflict(&source_entry, destination, &entry.file_name(), args)?;
                 }
             } else {
                 fs::rename(&source_entry, &destination_entry).map_err(|e| {
@@ -406,7 +723,7 @@ fn merge_legacy_directory_contents(source: &Path, destination: &Path) -> Result<
                 })?;
             }
         } else {
-            move_legacy_conflict(&source_entry, destination, &entry.file_name())?;
+            move_legacy_conflict(&source_entry, destination, &entry.file_name(), args)?;
         }
     }
     Ok(())
@@ -425,6 +742,7 @@ fn move_legacy_conflict(
     source: &Path,
     destination_dir: &Path,
     original_name: &std::ffi::OsStr,
+    args: &Args,
 ) -> Result<(), String> {
     let source_metadata = fs::symlink_metadata(source)
         .map_err(|e| format!("Inspect conflict source {:?} failed: {}", source, e))?;
@@ -438,10 +756,9 @@ fn move_legacy_conflict(
         } else if source_metadata.file_type().is_dir() {
             match fs::create_dir(&destination) {
                 Ok(()) => {
-                    merge_legacy_directory_contents(source, &destination)?;
-                    fs::remove_dir(source).map_err(|e| {
-                        format!("Remove merged conflict folder {:?} failed: {}", source, e)
-                    })?;
+                    merge_legacy_directory_contents(source, &destination, args)?;
+                    // 派生名フォルダなどが残って空にならない場合の存続を許容する。
+                    let _ = fs::remove_dir(source);
                     println!("[INFO] Preserved folder conflict as {:?}", destination);
                     return Ok(());
                 }
@@ -604,7 +921,7 @@ mod tests {
         let (files, _) = collector.finish();
 
         // 循環していても走査は終了し、実ファイルは重複除去される。
-        assert!(files.iter().any(|path| path.ends_with("a/image.png")));
+        assert!(files.iter().any(|file| file.real.ends_with("a/image.png")));
         if cycle_created {
             assert!(collector.links_followed >= 1);
             assert!(collector.links_skipped >= 1);
@@ -673,11 +990,64 @@ fn t27_direct_file_filters_output_folders_and_extensions() {
     let (files, _) = collector.finish();
 
     assert_eq!(collector.excluded, 2);
-    assert_eq!(files, vec![root.join("ok.png")]);
+    // 直接指定は入力表記のまま保持する（リンク名基準の拡張子判定と表示のため）。
+    assert_eq!(
+        files.iter().map(|file| file.display.clone()).collect::<Vec<_>>(),
+        vec![root.join("ok.png")]
+    );
     let _ = fs::remove_dir_all(root);
 }
 
-fn write_dummy(path: &Path) {
-    fs::write(path, b"x").unwrap();
+    /// 同一性キーは `.` / `..` を含む表記を吸収する。
+    #[test]
+    fn identity_key_resolves_dot_segments() {
+        let root = temp_dir("identity");
+        fs::create_dir_all(root.join("x/y")).unwrap();
+        let base = identity_key(&root.join("x/y")).expect("key");
+        let dotted = identity_key(&root.join("x/y/../y")).expect("key");
+        assert_eq!(base, dotted);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// 大小文字を区別しないファイルシステムでのみ畳み込み比較する。
+    #[test]
+    fn keys_match_follows_the_file_system_case_rules() {
+        assert!(keys_match("a\\b", "a\\b"));
+        #[cfg(windows)]
+        assert!(keys_match("A\\B", "a\\b"));
+        #[cfg(not(windows))]
+        assert!(!keys_match("A\\B", "a\\b"));
+    }
+
+    /// 直接指定の拡張子判定は入力（リンク名）基準、収集は実パス基準で行う。
+    /// リンクを作れない環境でも判別できるよう、表示名と実パスを分けて直接渡す。
+    #[test]
+    fn direct_file_filter_uses_the_display_name_and_collects_the_real_path() {
+        let root = temp_dir("direct-display");
+        let real = root.join("data.bin");
+        write_dummy(&real);
+        let args = args();
+        let mut collector = Collector::new(&args);
+        collector.collect_direct_file(Path::new("track.png"), &real);
+        let (files, _) = collector.finish();
+        assert_eq!(collector.excluded, 0);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].display, Path::new("track.png"));
+        assert_eq!(files[0].real, real);
+
+        // 実パス側が出力フォルダ配下なら除外する（判定は実パス基準）。
+        let inside = root.join("comfyui_img");
+        fs::create_dir_all(&inside).unwrap();
+        write_dummy(&inside.join("a.bin"));
+        let mut collector = Collector::new(&args);
+        collector.collect_direct_file(Path::new("a.png"), &inside.join("a.bin"));
+        assert_eq!(collector.excluded, 1);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    fn write_dummy(path: &Path) {
+        fs::write(path, b"x").unwrap();
+    }
 }
-}
+
+

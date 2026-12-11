@@ -7,17 +7,19 @@
 * **`sd_meta_sorter.exe`**: 未仕分けの画像を分類フォルダへ仕分ける（通常の使い方）
 * **`sd_meta_cleanup.exe`**: 仕分け済みフォルダを洗い直し、誤検知だけを親フォルダへ戻す（[後述](#sd_meta_cleanup誤検知フォルダ整理ツール)）
 
-画像ファイル（PNG, JPG, WEBP, AVIF）に含まれるメタデータをスキャンし、ComfyUI、WebUI、NovelAI、SwarmUI、InvokeAI を判別して整理します。AVIF は現行の解析エンジンが未対応のためスキップされます。
+画像・動画・音声・GIF に含まれるメタデータをスキャンし、ComfyUI、WebUI、NovelAI、SwarmUI、InvokeAI を判別して、**種別ごとのフォルダ**（画像 `_img` / 動画 `_video` / 音声 `_audio`）へ整理します。AI 生成では動画と音声・音楽が同時に作られるため、これらをまとめて仕分けます。
 
 ## 特徴
 
 *   **高速動作**: Rust言語と並列処理（Rayon）により、大量の画像も一瞬でスキャン・仕分けします。
-*   **インテリジェントな仕分け**:
-    *   **ComfyUI**: `comfyui_img` フォルダへ移動
-    *   **WebUI**: `webui_img` フォルダへ移動
-    *   **NovelAI**: `NovelAI_img` フォルダへ移動
-    *   **SwarmUI**: `SwarmUI_img` フォルダへ移動
-    *   **InvokeAI**: `InvokeAI_img` フォルダへ移動
+*   **インテリジェントな仕分け**: 分類（ComfyUI / WebUI / NovelAI / SwarmUI / InvokeAI）と
+    種別（画像 / 動画 / 音声）の組み合わせでフォルダを決めます。種別は拡張子ではなく
+    **実形式**で判定します（`.avif` は fast_meta v3 が MP4 として返すため画像扱い）。
+    *   画像: `comfyui_img` / `webui_img` / `NovelAI_img` / `SwarmUI_img` / `InvokeAI_img`
+    *   動画: `comfyui_video` / `webui_video` / `NovelAI_video` / `SwarmUI_video` / `InvokeAI_video`
+    *   音声: `comfyui_audio` / `webui_audio` / `NovelAI_audio` / `SwarmUI_audio` / `InvokeAI_audio`
+    *   画像用フォルダ名を変えた場合は、末尾の `_img` を `_video` / `_audio` に置き換えて派生します
+        （`_img` で終わらない名前なら末尾に付加）
     *   **メタデータなし**: 移動せず、そのまま無視（スキップ）
 *   **無駄のない動作**: 仕分け対象の画像が見つかった場合のみ、その画像があるフォルダ内にサブフォルダを作成します。空のフォルダは作られません。
 *   **ステルス情報**: 内蔵の fast_meta ライブラリが Stealth PNG Info を検出します。構造（JSON のトップレベル）で判別できれば強い証拠として扱い、判別できない本文は
@@ -40,13 +42,22 @@
   どのフォルダにも仕分けられません（既知の制限）。
 - **16MB 上限**: fast_meta は EXIF／XMP パケットが 16MB を超えると「その担体が 0 件」に
   なります（資源保護のための仕様）。
+- **対象拡張子**: 画像 `png` / `jpg` / `jpeg` / `webp` / `avif`、GIF `gif`、動画 `mp4` /
+  `mov` / `m4v` / `mkv` / `webm`、音声 `m4a` / `flac` / `ogg` / `opus` / `mp3` / `wav` /
+  `aiff` / `aif`。**`m4b` / `oga` / `mka` は対象外**、**AIFC は形式判定の対象外**です。
+- **種別はコンテナ形式で決まります**。音声だけを持つ WebM / MP4 も `_video` に入ります。
+  Ogg コンテナの FLAC など、形式判定が対象外の組み合わせは仕分けられません。
+- **非準拠の ID3v2.4** で復旧経路から回収したレコードは unproven 印が付かず、通常の
+  レコードとして扱われます（既知の制限）。
+- **未完スキャン**: 途中で切れたファイルなどは「未完」として数えますが、分類が確定すれば
+  仕分けます（`Incomplete scans:` 行に件数を表示）。
 - **PNG の未証明レコード**: IEND 到達や CRC 接続証明が無いまま拾ったレコードは
   `Source::PngUnproven` として隔離し、弱い証拠としてのみ扱います。
 
 ## 動作の仕組み
 
 本ツールは単一の exe で完結して動作します。画像の解析には
-[fast_meta](https://github.com/wai55555/checkImageMetadata) v2.3.0 をライブラリとして
+[fast_meta](https://github.com/wai55555/checkImageMetadata) v3.0.0 をライブラリとして
 プロセス内で呼び出します。`fast_meta.exe` を別途ダウンロードしたり、同じフォルダに
 置いたりする必要はありません。
 
@@ -98,7 +109,7 @@ Options:
   -i, --invoke-dir-name <NAME>   InvokeAI用フォルダ名 (デフォルト: InvokeAI_img)
       --copy                     ファイルを移動せず、コピーする
   -h, --help                     ヘルプを表示
-  -V, --version                  バージョンを表示 (2.0.1b)
+  -V, --version                  バージョンを表示 (3.0.0)
 ```
 
 整理先フォルダ名を変更した場合も、次回実行時の走査からそのフォルダは除外されます。
@@ -283,6 +294,30 @@ C:\Images\
   ├── InvokeAI_img\
   │     └── 006.png  (InvokeAI製)
   ├── 003.jpg  (そのまま)
+```
+
+動画・音声・GIF も同じ分類の種別フォルダへ入ります（種別は実形式で判定）。
+
+実行前：
+```text
+C:\Media\
+  ├── 101.mp4   (ComfyUI製の動画)
+  ├── 102.flac  (ComfyUI製の音声)
+  ├── 103.mp3   (WebUI製の音声)
+  ├── 104.gif   (WebUI製のアニメーション)
+```
+
+実行後：
+```text
+C:\Media\
+  ├── comfyui_video\
+  │     └── 101.mp4
+  ├── comfyui_audio\
+  │     └── 102.flac
+  ├── webui_audio\
+  │     └── 103.mp3
+  ├── webui_img\
+  │     └── 104.gif
 ```
 
 ## ライセンス

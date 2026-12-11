@@ -165,8 +165,8 @@ checksum = "48c757948c5ede0e46177b7add2e67155f70e33c07fea8284df6576da70b3719"
 
 [[package]]
 name = "fast_meta"
-version = "2.3.0"
-source = "git+https://github.com/wai55555/checkImageMetadata?tag=v2.3.0#3c3eda6fc49318673fa4bcb44a3b74cdcfc475ae"
+version = "3.0.0"
+source = "git+https://github.com/wai55555/checkImageMetadata?tag=v3.0.0#470c16dc5240cc915fc74d9a2a535a1ac4d27b74"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -292,7 +292,7 @@ checksum = "28d3b2b1366ec20994f1fd18c3c594f05c5dd4bc44d8bb0c1c632c8d6829481f"
 
 [[package]]
 name = "sd_meta_tools"
-version = "2.2.0"
+version = "3.0.0"
 dependencies = [
  "clap",
  "fast_meta",
