@@ -417,8 +417,12 @@ fn direct_and_link_inputs_sort_the_same() {
     }
     let output = run(&[&outside.to_string_lossy()]);
     assert!(output.status.success(), "{}", stderr(&output));
-    // リンク自体は残り、実ファイルは実パスの親（source）の仕分け先へ移る。
-    assert!(outside.exists(), "the link itself must stay");
+    // リンク自体は残り（実ファイル移動後は dangling になるため symlink_metadata で見る）、
+    // 実ファイルは実パスの親（source）の仕分け先へ移る。
+    assert!(
+        fs::symlink_metadata(&outside).is_ok(),
+        "the link entry itself must stay"
+    );
     assert!(nested.join("comfyui_audio/second.flac").is_file());
     assert!(!second.exists(), "the real file must be moved");
 }
@@ -517,6 +521,11 @@ fn legacy_migration_leaves_derived_folders_in_place() {
     let output = run(&[&dir.path.to_string_lossy()]);
     assert!(output.status.success(), "{}", stderr(&output));
 
+    // 直下の画像は移行されている（移行が no-op でも通るテストにしない）。
+    assert!(
+        dir.path.join("webui_img/photo.png").is_file(),
+        "the legacy file must be migrated"
+    );
     // 派生名フォルダは移行されず旧フォルダ内に残る。
     assert!(
         legacy.join("comfyui_video/clip.mp4").is_file(),
@@ -526,4 +535,132 @@ fn legacy_migration_leaves_derived_folders_in_place() {
         !dir.path.join("webui_img/comfyui_video").exists(),
         "the derived folder must not be merged into the current output folder"
     );
+}
+
+/// 旧フォルダへの別名リンクを走査しても、実パス側で移行され中身を取りこぼさない。
+#[test]
+fn alias_links_to_legacy_folders_are_migrated_on_the_real_path() {
+    let dir = TempDir::new();
+    let legacy = dir.path.join("webui_image");
+    fs::create_dir_all(&legacy).unwrap();
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.extend_from_slice(&[0u8; 32]);
+    fs::write(legacy.join("photo.png"), &png).unwrap();
+    let alias = dir.path.join("alias");
+    let created = {
+        #[cfg(windows)]
+        {
+            Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&alias)
+                .arg(&legacy)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&legacy, &alias).is_ok()
+        }
+    };
+    if !created {
+        eprintln!("skipped: cannot create a link on this environment");
+        return;
+    }
+
+    // リンク自体を入力にしても、移行は実パス側で行う。
+    let output = run(&[&alias.to_string_lossy()]);
+    let out = stdout(&output);
+    assert!(output.status.success(), "{out}{}", stderr(&output));
+    assert!(
+        dir.path.join("webui_img/photo.png").is_file(),
+        "the real legacy folder must be migrated: {out}"
+    );
+}
+
+/// 旧名を持つ別名リンク（webui_image -> 通常フォルダ）では、リンク先を移行しない。
+#[test]
+fn a_legacy_named_alias_to_a_normal_folder_is_not_migrated() {
+    let dir = TempDir::new();
+    let normal = dir.path.join("normal");
+    fs::create_dir_all(&normal).unwrap();
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.extend_from_slice(&[0u8; 32]);
+    fs::write(normal.join("photo.png"), &png).unwrap();
+    let legacy_named = dir.path.join("webui_image");
+    let created = {
+        #[cfg(windows)]
+        {
+            Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&legacy_named)
+                .arg(&normal)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&normal, &legacy_named).is_ok()
+        }
+    };
+    if !created {
+        eprintln!("skipped: cannot create a link on this environment");
+        return;
+    }
+
+    let output = run(&[&legacy_named.to_string_lossy()]);
+    let out = stdout(&output);
+    assert!(output.status.success(), "{out}{}", stderr(&output));
+    // 実パス側は通常フォルダなので移行されず、中身が普通に収集される。
+    assert!(normal.join("photo.png").is_file(), "{out}");
+    assert!(
+        !dir.path.join("webui_img").exists(),
+        "the link target must not be migrated: {out}"
+    );
+}
+
+/// 直接入力の除外は `Excluded` に数える（派生名フォルダ配下のファイル・フォルダ）。
+#[test]
+fn direct_inputs_inside_output_folders_are_excluded_and_counted() {
+    let dir = TempDir::new();
+    let output = dir.path.join("comfyui_img");
+    fs::create_dir_all(&output).unwrap();
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.extend_from_slice(&[0u8; 32]);
+    fs::write(output.join("inside.png"), &png).unwrap();
+
+    let output_log = run(&[
+        &output.join("inside.png").to_string_lossy(),
+        &output.to_string_lossy(),
+    ]);
+    let out = stdout(&output_log);
+    assert!(output_log.status.success(), "{out}{}", stderr(&output_log));
+    assert!(out.contains("Found 0 files."), "{out}");
+    assert!(
+        out.contains("Excluded (output folder / unsupported): 2"),
+        "{out}"
+    );
+}
+
+/// 旧フォルダ内のファイルを直接指定すると、移行してから除外する（仕分けはしない）。
+#[test]
+fn a_direct_file_inside_the_legacy_folder_is_migrated_then_excluded() {
+    let dir = TempDir::new();
+    let legacy = dir.path.join("webui_image");
+    fs::create_dir_all(&legacy).unwrap();
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.extend_from_slice(&[0u8; 32]);
+    fs::write(legacy.join("inner.png"), &png).unwrap();
+
+    let output = run(&[&legacy.join("inner.png").to_string_lossy()]);
+    let out = stdout(&output);
+    assert!(output.status.success(), "{out}{}", stderr(&output));
+    assert!(out.contains("Found 0 files."), "{out}");
+    assert!(
+        out.contains("Excluded (output folder / unsupported): 1"),
+        "{out}"
+    );
+    // 移行は実行されている。
+    assert!(dir.path.join("webui_img/inner.png").is_file(), "{out}");
 }

@@ -107,8 +107,9 @@
 - 弱票は意味単位の種類IDで管理し、レコード順序に依存しない集合とする。同義キー
   （`©cmt` と `©des`、`invokeai_metadata` と `sd-metadata`、`parameters` 内 sui と
   `sui_image_params`）は同じ種類IDに畳み、単一レコードで弱複合を自己成立させない。
-- 値検証に落ちたレコードは弱票にならない。`parameters` に sui を含む unproven レコードの
-  方向は SwarmUI のみ。
+- 値検証に落ちたレコードは弱票にならない。unproven の `parameters` は弱票のみとし、
+  `"sui_image_params"` を含む場合は SwarmUI 方向のみ（WebUI 方向には数えない）、
+  含まない場合は WebUI 方向の弱票にする（単独確定させない）。
 - 確定規則: 同方向の異なる種類 2 つ以上で確定。ComfyUI 方向は unproven 弱票を含む複合に
   限り確定（証明済みのみでは従来どおり確定しない）。SwarmUI / InvokeAI は異なるキーの
   unproven 弱票 2 種で確定する。
@@ -139,6 +140,11 @@
   MP3 TXXX parameters / WAV ICMT 本文判定 / GIF comment 本文判定）で
   収集 → 分類 → 派生フォルダ移動を通す。拡張子の大小・実形式優先・直接指定／リンク経由・
   未完件数の計上と終了コード不変を固定する。
+- 弱複合の優先順位（Swarm > Invoke > Comfy > NovelAI > WebUI）とレコード順序に依存しない
+  こと、証明済みと unproven の同種票が 1 種類に畳まれることを固定する。
+- 未完了の計上は「レコードが残る形」で切り詰めたコンテナを使い、移動先まで確認する。
+- 派生フォルダ配下の直接指定（ファイル・フォルダ）が移行副作用なしで除外され、`excluded`
+  に数えられることを固定する。
 - README に旧バージョン表記・`Found.*images` が残らないこと。
 
 ## 7. 決定済み未決（U-1〜U-5）

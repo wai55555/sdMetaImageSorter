@@ -99,12 +99,19 @@ impl<'a> Collector<'a> {
                 }
             }
         } else if input.is_file() {
-            // 除外（拡張子・出力名の祖先）を移行より先に判定する。
-            if !is_supported_media_path(input) || has_output_folder_ancestor(&real, self.args) {
+            // 除外を移行より先に判定する。旧名 webui_image 配下は移行してから除外し、
+            // 派生名（仕分け先）配下は移行副作用なしで除外する。
+            if !is_supported_media_path(input) || has_derived_ancestor(&real, self.args) {
                 self.excluded += 1;
                 return;
             }
-            let (path, warning) = prepare_file_input(input, self.args);
+            if has_legacy_ancestor(&real, self.args) {
+                let _ = prepare_file_input(&real, self.args);
+                self.excluded += 1;
+                return;
+            }
+            // 移行範囲はリンクの置き場所ではなく実パス側で判定する。
+            let (path, warning) = prepare_file_input(&real, self.args);
             if let Some(warning) = warning {
                 // REQ-COL-04: 移行の失敗は指定ファイルの仕分けを中止させない。
                 eprintln!(
@@ -155,33 +162,29 @@ impl<'a> Collector<'a> {
         {
             return;
         }
-        if let Some(name) = dir.file_name().map(|name| name.to_string_lossy()) {
-            if let Some(target_name) = legacy_target_name(&name, self.args) {
-                if !name.eq_ignore_ascii_case(target_name) {
-                    let migrated = dir
-                        .parent()
-                        .ok_or_else(|| "Legacy output folder has no parent".to_string())
-                        .and_then(|parent| migrate_legacy_directory(dir, &parent.join(target_name), self.args));
-                    if let Err(error) = migrated {
-                        self.record_collection_error(dir, &error);
-                    }
-                    return;
+        // 旧出力フォルダは実パス側で移行する（別名リンク経由でもリンク先を移行し、
+        // リンクの置き場所ではありません）。
+        if let Some(name) = real_name(&real) {
+            if is_legacy_output_name(&name, self.args) {
+                let target_name = match legacy_target_name(&name, self.args) {
+                    Some(target_name) => target_name.to_string(),
+                    None => return,
+                };
+                let migrated = real
+                    .parent()
+                    .ok_or_else(|| "Legacy output folder has no parent".to_string())
+                    .and_then(|parent| {
+                        migrate_legacy_directory(&real, &parent.join(target_name), self.args)
+                    });
+                if let Err(error) = migrated {
+                    self.record_collection_error(dir, &error);
                 }
-            }
-            if is_current_output_name(&name, self.args) {
                 return;
             }
         }
 
         // REQ-COL-01: 実パスで循環を検出する。同じ実フォルダを二度走査しない。
-        let canonical = match fs::canonicalize(dir) {
-            Ok(path) => path,
-            Err(error) => {
-                self.record_collection_error(dir, &format!("Canonicalize failed: {}", error));
-                return;
-            }
-        };
-        if !self.visited_dirs.insert(canonical) {
+        if !self.visited_dirs.insert(real.clone()) {
             if via_link {
                 self.links_skipped += 1;
             }
@@ -229,9 +232,9 @@ impl<'a> Collector<'a> {
                         if is_supported_media_path(&path) {
                             match fs::canonicalize(&path) {
                                 Ok(real) => {
-                                    // リンク先実パスが出力名・旧名の配下なら収集しない。
+                                    // リンク先実パスが出力名・旧名の配下なら、このリンクだけを飛ばす。
                                     if has_output_folder_ancestor(&real, self.args) {
-                                        return;
+                                        continue;
                                     }
                                     self.links_followed += 1;
                                     self.collected.push(CollectedFile { display: path, real });
@@ -300,16 +303,23 @@ fn is_legacy_output_name(name: &str, args: &Args) -> bool {
 
 /// 実パスが出力フォルダ（派生 15 名）または旧名の配下にあるか。
 fn has_output_folder_ancestor(real: &Path, args: &Args) -> bool {
-    real.ancestors().skip(1).any(|ancestor| {
-        ancestor
-            .file_name()
-            .map(|name| name.to_string_lossy())
-            .is_some_and(|name| {
-                is_current_output_name(&name, args)
-                    || legacy_target_name(&name, args)
-                        .is_some_and(|target| !name.eq_ignore_ascii_case(target))
-            })
-    })
+    has_derived_ancestor(real, args) || has_legacy_ancestor(real, args)
+}
+
+/// 祖先に派生名フォルダ（15 名）があるか。
+fn has_derived_ancestor(real: &Path, args: &Args) -> bool {
+    real.ancestors()
+        .skip(1)
+        .filter_map(|ancestor| ancestor.file_name())
+        .any(|name| is_current_output_name(&name.to_string_lossy(), args))
+}
+
+/// 祖先に旧出力フォルダ名があるか。
+fn has_legacy_ancestor(real: &Path, args: &Args) -> bool {
+    real.ancestors()
+        .skip(1)
+        .filter_map(|ancestor| ancestor.file_name())
+        .any(|name| is_legacy_output_name(&name.to_string_lossy(), args))
 }
 
 fn prepare_folder_input(path: &Path, args: &Args) -> Result<PathBuf, String> {
@@ -485,18 +495,33 @@ fn migrate_legacy_directory(
     Ok(())
 }
 
-/// 直下に派生名フォルダ（15 名）を含むか。
+/// 子孫（直下に限らない）に派生名フォルダ（15 名）を含むか。
 fn contains_derived_child(source: &Path, args: &Args) -> bool {
-    let Ok(entries) = fs::read_dir(source) else {
-        return false;
-    };
-    entries.filter_map(|entry| entry.ok()).any(|entry| {
-        entry
-            .file_type()
-            .map(|file_type| file_type.is_dir())
-            .unwrap_or(false)
-            && is_current_output_name(&entry.file_name().to_string_lossy(), args)
-    })
+    fn walk(directory: &Path, args: &Args, depth: usize) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        let Ok(entries) = fs::read_dir(directory) else {
+            return false;
+        };
+        for entry in entries.filter_map(|entry| entry.ok()) {
+            let is_dir = entry
+                .file_type()
+                .map(|file_type| file_type.is_dir())
+                .unwrap_or(false);
+            if !is_dir {
+                continue;
+            }
+            if is_current_output_name(&entry.file_name().to_string_lossy(), args) {
+                return true;
+            }
+            if walk(&entry.path(), args, depth + 1) {
+                return true;
+            }
+        }
+        false
+    }
+    walk(source, args, 0)
 }
 
 fn merge_legacy_directory_contents(
@@ -515,8 +540,17 @@ fn merge_legacy_directory_contents(
             .file_type()
             .map_err(|e| format!("Read file type for {:?} failed: {}", source_entry, e))?;
         // 派生名フォルダ（動画・音声などの仕分け先）は移行せず旧フォルダ内に残す。
+        // リンク越しに派生名フォルダを指す場合も動かさない。
         let entry_name = entry.file_name().to_string_lossy().into_owned();
-        if source_type.is_dir() && is_current_output_name(&entry_name, args) {
+        if is_current_output_name(&entry_name, args) {
+            continue;
+        }
+        if source_type.is_symlink()
+            && fs::canonicalize(source_entry.as_path())
+                .ok()
+                .and_then(|real| real_name(&real))
+                .is_some_and(|name| is_current_output_name(&name, args))
+        {
             continue;
         }
         let destination_metadata = match fs::symlink_metadata(&destination_entry) {
@@ -581,9 +615,8 @@ fn move_legacy_conflict(
             match fs::create_dir(&destination) {
                 Ok(()) => {
                     merge_legacy_directory_contents(source, &destination, args)?;
-                    fs::remove_dir(source).map_err(|e| {
-                        format!("Remove merged conflict folder {:?} failed: {}", source, e)
-                    })?;
+                    // 派生名フォルダなどが残って空にならない場合の存続を許容する。
+                    let _ = fs::remove_dir(source);
                     println!("[INFO] Preserved folder conflict as {:?}", destination);
                     return Ok(());
                 }
@@ -817,7 +850,7 @@ fn t27_direct_file_filters_output_folders_and_extensions() {
     assert_eq!(collector.excluded, 2);
     assert_eq!(
         files.iter().map(|file| file.display.clone()).collect::<Vec<_>>(),
-        vec![root.join("ok.png")]
+        vec![fs::canonicalize(root.join("ok.png")).unwrap()]
     );
     let _ = fs::remove_dir_all(root);
 }

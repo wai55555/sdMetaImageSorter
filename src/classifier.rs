@@ -943,7 +943,7 @@ fn exact_key(keyword: &str) -> Option<&'static str> {
         "sd-metadata" => "sd-metadata",
         "invokeai_workflow" => "invokeai_workflow",
         "invokeai_graph" => "invokeai_graph",
-        "Dream" => "dream",
+        "Dream" | "dream" => "dream",
         "use_stable_diffusion_model" => "use_stable_diffusion_model",
         "aipromptinformation" => "aipromptinformation",
         "digitalsourcetype" => "digitalsourcetype",
@@ -1758,6 +1758,27 @@ mod tests {
         assert_eq!(
             classify_av(&[invoke2, invoke, swarm2, swarm]),
             TargetType::SwarmUI
+        );
+        // InvokeAI 方向の 2 種でも確定する。
+        assert_eq!(
+            classify_av(&[
+                av_detail(Source::MatroskaTag, "a", "invokeai_metadata", AV_FALLBACK_UNPROVEN),
+                av_detail(Source::MatroskaTag, "b", "invokeai_graph", AV_FALLBACK_UNPROVEN),
+            ]),
+            TargetType::InvokeAI
+        );
+        // NovelAI 方向（パック + ツール名）。
+        assert_eq!(
+            classify_av(&[
+                av_detail(
+                    Source::Mp4Xmp,
+                    "{\"Comment\":\"{}\",\"Description\":\"a cat\"}",
+                    "UserComment",
+                    AV_FALLBACK_UNPROVEN
+                ),
+                av_detail(Source::FlacComment, "NovelAI", "software", AV_FALLBACK_UNPROVEN),
+            ]),
+            TargetType::NovelAI
         );
     }
 
