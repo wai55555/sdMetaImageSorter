@@ -656,3 +656,72 @@ fn unproven_png_records_do_not_sort_on_their_own() {
     assert!(dir.path.join("unproven.png").is_file());
     assert!(!dir.path.join("CustomWebui").exists());
 }
+
+// ---- A1111 形式本文の `Version: ComfyUI` 判定 ----
+
+/// 実サンプル形の A1111 本文（設定行の末尾側に `Version: ComfyUI`）。
+const COMFY_A1111_BODY: &str = "a cat\nNegative prompt: blur\nSteps: 20, Sampler: euler, CFG scale: 8.0, Seed: 123, Size: 1x1, Model hash: abc, Model: x, VAE hash: def, VAE: y, TI hashes: \"\", Version: ComfyUI, Hashes: {\"model\": \"abc\"}";
+
+/// 1 エントリだけを持つリトルエンディアンの TIFF（EXIF 本体）。
+fn tiff_with_tag(tag: u16, field_type: u16, value: &[u8]) -> Vec<u8> {
+    let value_offset = 8 + 2 + 12 + 4;
+    let mut tiff = b"II*\0".to_vec();
+    tiff.extend_from_slice(&8u32.to_le_bytes());
+    tiff.extend_from_slice(&1u16.to_le_bytes());
+    tiff.extend_from_slice(&tag.to_le_bytes());
+    tiff.extend_from_slice(&field_type.to_le_bytes());
+    tiff.extend_from_slice(&(value.len() as u32).to_le_bytes());
+    tiff.extend_from_slice(&(value_offset as u32).to_le_bytes());
+    tiff.extend_from_slice(&0u32.to_le_bytes());
+    tiff.extend_from_slice(value);
+    tiff
+}
+
+/// EXIF UserComment に本文を持つ JPEG。
+fn jpeg_with_exif_user_comment(body: &str) -> Vec<u8> {
+    let mut payload = b"Exif\0\0".to_vec();
+    let mut value = b"ASCII\0\0\0".to_vec();
+    value.extend_from_slice(body.as_bytes());
+    payload.extend_from_slice(&tiff_with_tag(0x9286, 7, &value));
+    let mut jpeg = b"\xff\xd8".to_vec();
+    jpeg.extend_from_slice(&[0xff, 0xe1]);
+    jpeg.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+    jpeg.extend_from_slice(&payload);
+    jpeg.extend_from_slice(b"\xff\xda");
+    jpeg
+}
+
+/// 実サンプル形（EXIF UserComment のみ・workflow 無し）は ComfyUI へ仕分けられる。
+#[test]
+fn version_comfyui_sorts_the_exif_user_comment_sample_into_comfyui() {
+    let dir = TempDir::new();
+    fs::write(
+        dir.path.join("comfy_sample.jpg"),
+        jpeg_with_exif_user_comment(COMFY_A1111_BODY),
+    )
+    .unwrap();
+
+    let output = run(&dir.path);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("  -> ComfyUI: 1"), "{stdout}");
+    assert!(stdout.contains("  -> WebUI: 0"), "{stdout}");
+    assert!(dir.path.join("CustomComfy/comfy_sample.jpg").is_file());
+}
+
+/// PNG parameters で 64KiB を超える長プロンプトでも、設定行が末尾にあれば検出する。
+#[test]
+fn version_comfyui_detects_a_long_parameters_body() {
+    let dir = TempDir::new();
+    let mut body = String::from("a cat\n");
+    body.push_str(&"z".repeat(70 * 1024));
+    body.push('\n');
+    body.push_str("Negative prompt: blur\nSteps: 20, Sampler: euler, Version: ComfyUI");
+    write_png(&dir.path, "long.png", &[text_chunk("parameters", &body)]);
+
+    let output = run(&dir.path);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("  -> ComfyUI: 1"), "{stdout}");
+    assert!(dir.path.join("CustomComfy/long.png").is_file());
+}

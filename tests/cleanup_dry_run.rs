@@ -811,3 +811,140 @@ fn unreadable_file_is_an_error_and_is_not_returned() {
     assert!(out.contains("エラー: empty.png（"), "{out}");
     assert!(!out.contains("戻し予定: empty.png"), "{out}");
 }
+
+// ---- A1111 形式本文の `Version: ComfyUI` 判定 / AVIF の分類 ----
+
+const COMFY_A1111_BODY: &str = "a cat\nNegative prompt: blur\nSteps: 20, Sampler: euler, CFG scale: 8.0, Seed: 123, Size: 1x1, Model hash: abc, Model: x, VAE hash: def, VAE: y, TI hashes: \"\", Version: ComfyUI, Hashes: {\"model\": \"abc\"}";
+
+/// `webui_img` 内の実サンプル形 JPEG は誤配置として親フォルダへ戻る。
+#[test]
+fn version_comfyui_file_in_webui_img_is_returned_by_cleanup() {
+    let dir = TempDir::new();
+    let webui = dir.path.join("webui_img");
+    fs::create_dir_all(&webui).unwrap();
+    fs::write(
+        webui.join("comfy_sample.jpg"),
+        jpeg_with_exif_tag(
+            0x9286,
+            7,
+            format!("ASCII\0\0\0{}", COMFY_A1111_BODY).as_bytes(),
+        ),
+    )
+    .unwrap();
+
+    let output = run_dry(&[&webui], &[]);
+    let out = stdout(&output);
+    assert_eq!(exit_code(&output), 0, "{out}{}", stderr(&output));
+    assert!(out.contains("戻し予定: comfy_sample.jpg（誤配置）"), "{out}");
+    assert!(
+        out.contains("戻し（None） 0 + 戻し（誤配置） 1"),
+        "{out}"
+    );
+}
+
+// ---- AVIF（sorter と同じ AV 経路で分類する） ----
+
+fn isobmff_atom(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len() + 8);
+    out.extend_from_slice(&((payload.len() + 8) as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn isobmff_hdlr(handler_type: &[u8; 4]) -> Vec<u8> {
+    let mut payload = vec![0u8; 4];
+    payload.extend_from_slice(handler_type);
+    payload.extend_from_slice(b"appl");
+    payload.extend_from_slice(&[0u8; 9]);
+    payload.extend_from_slice(b"\0");
+    isobmff_atom(b"hdlr", &payload)
+}
+
+fn isobmff_data(value: &[u8]) -> Vec<u8> {
+    let mut payload = 1u32.to_be_bytes().to_vec();
+    payload.extend_from_slice(&0u16.to_be_bytes());
+    payload.extend_from_slice(&0u16.to_be_bytes());
+    payload.extend_from_slice(value);
+    isobmff_atom(b"data", &payload)
+}
+
+/// 指定ブランドの ISOBMFF に mdta の 1 レコードを入れた最小構成。
+fn isobmff_with_mdta(brand: &[u8; 4], key: &str, value: &str) -> Vec<u8> {
+    let mut ftyp_payload = brand.to_vec();
+    ftyp_payload.extend_from_slice(&0u32.to_be_bytes());
+    ftyp_payload.extend_from_slice(brand);
+    let ftyp = isobmff_atom(b"ftyp", &ftyp_payload);
+
+    let mut keys_payload = vec![0u8; 4];
+    keys_payload.extend_from_slice(&1u32.to_be_bytes());
+    let mut entry = vec![0u8; 4];
+    entry.extend_from_slice(b"mdta");
+    entry.extend_from_slice(key.as_bytes());
+    let size = entry.len() as u32;
+    entry[0..4].copy_from_slice(&size.to_be_bytes());
+    keys_payload.extend_from_slice(&entry);
+    let keys = isobmff_atom(b"keys", &keys_payload);
+
+    let mut item_payload = isobmff_data(value.as_bytes());
+    let item = isobmff_atom(&1u32.to_be_bytes(), &item_payload);
+    item_payload = item;
+    let ilst = isobmff_atom(b"ilst", &item_payload);
+
+    let mut meta_payload = vec![0u8; 4];
+    meta_payload.extend_from_slice(&isobmff_hdlr(b"mdta"));
+    meta_payload.extend_from_slice(&keys);
+    meta_payload.extend_from_slice(&ilst);
+    let meta = isobmff_atom(b"meta", &meta_payload);
+
+    let mut moov_payload = isobmff_hdlr(b"mdir");
+    moov_payload.extend_from_slice(&meta);
+    let moov = isobmff_atom(b"moov", &moov_payload);
+
+    let mut file = ftyp;
+    file.extend_from_slice(&moov);
+    file
+}
+
+/// ComfyUI メタデータを持つ AVIF は仕分け済みとして残り、親へ戻らない（`.avif` / `.AVIF`）。
+#[test]
+fn avif_with_comfyui_metadata_is_kept_by_cleanup() {
+    for name in ["comfy.avif", "comfy.AVIF"] {
+        let dir = TempDir::new();
+        let comfy = dir.path.join("comfyui_img");
+        fs::create_dir_all(&comfy).unwrap();
+        fs::write(
+            comfy.join(name),
+            isobmff_with_mdta(b"avif", "prompt", "{\"1\":{\"class_type\":\"KSampler\"}}"),
+        )
+        .unwrap();
+
+        let output = run_dry(&[&comfy], &[]);
+        let out = stdout(&output);
+        assert_eq!(exit_code(&output), 0, "{name}: {out}{}", stderr(&output));
+        assert!(
+            out.contains("残留（正しい仕分け） 1"),
+            "{name}: {out}"
+        );
+        assert!(!out.contains(name), "{name}: {out}");
+    }
+}
+
+/// メタデータ無しの AVIF は従来どおり親フォルダへ戻る。
+#[test]
+fn avif_without_metadata_is_still_returned() {
+    let dir = TempDir::new();
+    let comfy = dir.path.join("comfyui_img");
+    fs::create_dir_all(&comfy).unwrap();
+    let mut brand_payload = b"avif".to_vec();
+    brand_payload.extend_from_slice(&0u32.to_be_bytes());
+    brand_payload.extend_from_slice(b"avif");
+    let mut file = isobmff_atom(b"ftyp", &brand_payload);
+    file.extend_from_slice(&[0u8; 8]);
+    fs::write(comfy.join("plain.avif"), &file).unwrap();
+
+    let output = run_dry(&[&comfy], &[]);
+    let out = stdout(&output);
+    assert_eq!(exit_code(&output), 0, "{out}{}", stderr(&output));
+    assert!(out.contains("戻し予定: plain.avif（None）"), "{out}");
+}
