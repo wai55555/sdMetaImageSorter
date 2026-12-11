@@ -233,7 +233,7 @@ pub struct ClassifierSink {
     /// 証明済みレコードだけの複合では確定させない（unproven 弱票が加わったときのみ効く）。
     weak_comfy_recorded: bool,
     // ---- AV（動画・音声）----
-    /// AV レコードの分類経路。既定は無効（sd_meta_cleanup は現行挙動のまま）。
+    /// AV レコードの分類経路。既定は無効（sd_meta_cleanup は `.avif` のときだけ有効化する）。
     av: bool,
     /// AV レコードの unproven 弱票（方向別の種類ID集合。順序に依存しない）。
     av_weak_webui: BTreeSet<&'static str>,
@@ -323,12 +323,27 @@ impl RecordSink for ClassifierSink {
                 "use_stable_diffusion_model" => self.easy_diffusion = true,
                 "workflow" | "generation_data" => self.comfy_strong = true,
                 "parameters" => {
-                    self.webui_strong = true;
+                    // REQ-VER-01: 設定行の `Version: ComfyUI` は生成元の自己申告。
+                    // 検出時は ComfyUI 強とし、同一本文の WebUI 側シグナルは抑制する。
+                    if declares_comfyui_version(body, VersionWindow::Tail) {
+                        self.comfy_strong = true;
+                    } else {
+                        self.webui_strong = true;
+                    }
                     if body.contains("\"sui_image_params\"") {
                         self.sui = true;
                     }
                 }
+                "Make" => {
+                    // REQ-EXIF-01: `workflow:` / `prompt:`（または接頭辞なし JSON）。
+                    if is_comfy_prefixed_json(body) {
+                        self.comfy_strong = true;
+                    }
+                }
                 "Model" => {
+                    if is_comfy_prefixed_json(body) {
+                        self.comfy_strong = true;
+                    }
                     if body.contains("sui_image_params") {
                         self.sui = true;
                     }
@@ -348,18 +363,27 @@ impl RecordSink for ClassifierSink {
                 "Software" => self.observe_ai_tool(body),
                 "CreatorTool" => self.observe_ai_tool(body),
                 "AIPromptInformation" => {
-                    if !body.trim().is_empty() {
+                    if declares_comfyui_version(body, VersionWindow::Tail) {
+                        self.comfy_strong = true;
+                    } else if !body.trim().is_empty() {
                         self.webui_strong = true;
                     }
                 }
                 "DigitalSourceType" => {
-                    if contains_ignore_ascii_case(body, b"trainedAlgorithmicMedia") {
+                    // REQ-DST-01: 合成宣言（composite…）を拾わない完全一致判定。
+                    if is_trained_algorithmic_media(body) {
                         self.webui_strong = true;
                     }
                 }
                 "UserComment" => {
+                    // REQ-VER-03: `Version: ComfyUI` の自己申告は ComfyUI 強とし、
+                    // 同一本文の WebUI 側シグナル（Draw Things・本文判定）は抑制する。
+                    let declares_comfy = declares_comfyui_version(body, VersionWindow::Head);
+                    if declares_comfy {
+                        self.comfy_strong = true;
+                    }
                     // REQ-CLS-02 (d): XMP UserComment の Draw Things 検証。
-                    if is_xmp_source(record.source) && is_draw_things_json(body) {
+                    if is_xmp_source(record.source) && is_draw_things_json(body) && !declares_comfy {
                         self.webui_strong = true;
                     }
                     // H-7: NovelAI パック（Comment＋Description）は強シグナルのまま。
@@ -372,9 +396,20 @@ impl RecordSink for ClassifierSink {
                     if contains_bytes(limited_bytes(body, TEXT_SCAN_LIMIT), b"\"workflow\"") {
                         self.weak_comfy_recorded = true;
                     }
-                    self.observe_text_block(body);
+                    if !declares_comfy {
+                        self.observe_text_block(body);
+                    }
                 }
-                "ImageDescription" => self.observe_text_block(body),
+                "ImageDescription" => {
+                    // REQ-VER-03 / REQ-EXIF-01: Version 自己申告か ComfyUI の JSON なら ComfyUI 強。
+                    if declares_comfyui_version(body, VersionWindow::Head)
+                        || is_comfy_prefixed_json(body)
+                    {
+                        self.comfy_strong = true;
+                    } else {
+                        self.observe_text_block(body);
+                    }
+                }
                 // REQ-CLS-02 (e)／REQ-INV-01: description・title は分類に使わない（無効）。
                 _ => {}
             }
@@ -382,9 +417,18 @@ impl RecordSink for ClassifierSink {
 
         if record.source == Source::JpegComment {
             // REQ-CLS-04: 表示ラベル（label）ではなく、fast_meta が渡す構造化された印で判定する。
+            // 両マーカーの印がある場合に限り、本文の設定行で `Version: ComfyUI` を確認する
+            // （Version 欄の確認のみ本文可。片マーカー・印無しでは本文を読まない）。
             // 両マーカーあり＝中、片方のみ＝弱（REQ-API-01）。
+            // REQ-VER-05: 両マーカーの印がある場合に限り、本文の設定行で Version 欄を確認する。
             match record.detail.as_deref() {
-                Some(JPEG_COM_A1111_BOTH_MARKERS) => self.webui_medium = true,
+                Some(JPEG_COM_A1111_BOTH_MARKERS) => {
+                    if declares_comfyui_version(body, VersionWindow::Whole) {
+                        self.comfy_strong = true;
+                    } else {
+                        self.webui_medium = true;
+                    }
+                }
                 Some(JPEG_COM_A1111_ONE_MARKER) => self.weak_webui_jpeg_com = true,
                 _ => {}
             }
@@ -495,13 +539,24 @@ impl ClassifierSink {
             "parameters" => {
                 if !empty {
                     let has_sui = body.contains("\"sui_image_params\"");
+                    let declares_comfy = declares_comfyui_version(body, VersionWindow::Tail);
                     if unproven {
-                        // unproven は弱票のみ。sui 含有時は SwarmUI 方向のみ、
-                        // 非含有時は WebUI 方向の弱票にして単独確定させない。
-                        if has_sui {
+                        // unproven は弱票のみ。Version 自己申告は ComfyUI 方向の新しい種類とし、
+                        // sui 含有時の SwarmUI 票は証明済み経路と同じく併存させる。
+                        if declares_comfy {
+                            self.weak_vote(Dir::Comfy, "version_comfyui");
+                            if has_sui {
+                                self.weak_vote(Dir::Swarm, "sui_image_params");
+                            }
+                        } else if has_sui {
                             self.weak_vote(Dir::Swarm, "sui_image_params");
                         } else {
                             self.weak_vote(Dir::WebUI, "parameters");
+                        }
+                    } else if declares_comfy {
+                        self.comfy_strong = true;
+                        if has_sui {
+                            self.sui = true;
                         }
                     } else {
                         self.webui_strong = true;
@@ -558,7 +613,7 @@ impl ClassifierSink {
                 }
             }
             "digitalsourcetype" => {
-                if contains_ignore_ascii_case(body, b"trainedAlgorithmicMedia") {
+                if is_trained_algorithmic_media(body) {
                     self.raise(unproven, Dir::WebUI, "digitalsourcetype");
                 }
             }
@@ -572,7 +627,16 @@ impl ClassifierSink {
     }
 
     /// AV の comment 系は本文の Steps: / Negative prompt: だけで判定する（§4.2）。
+    /// 設定行が `Version: ComfyUI` を自己申告している場合は ComfyUI 側に倒す（REQ-VER-06）。
     fn observe_av_comment(&mut self, body: &str, unproven: bool) {
+        if declares_comfyui_version(body, VersionWindow::Head) {
+            if unproven {
+                self.weak_vote(Dir::Comfy, "version_comfyui");
+            } else {
+                self.comfy_strong = true;
+            }
+            return;
+        }
         let window = limited_bytes(body, TEXT_SCAN_LIMIT);
         let negative = contains_bytes(window, b"Negative prompt:");
         let steps = contains_bytes(window, b"Steps: ");
@@ -646,7 +710,7 @@ impl ClassifierSink {
                 }
             }
             "DigitalSourceType" => {
-                if contains_ignore_ascii_case(body, b"trainedAlgorithmicMedia") {
+                if is_trained_algorithmic_media(body) {
                     self.raise(unproven, Dir::WebUI, "digitalsourcetype");
                 }
             }
@@ -654,7 +718,17 @@ impl ClassifierSink {
                 // 画像 XMP と同じく各アームを独立に評価する（排他にしない）。
                 // unproven では 1 レコードから同方向へ最大 1 票とし、
                 // WebUI 方向は drawthings > comment_both > steps > negprompt の優先順で選ぶ。
-                let drawthings = is_draw_things_json(body);
+                // REQ-VER-06: Version 自己申告は ComfyUI 側に倒し、同一本文の
+                // WebUI 方向の票は立てない。
+                let declares_comfy = declares_comfyui_version(body, VersionWindow::Head);
+                if declares_comfy {
+                    if unproven {
+                        self.weak_vote(Dir::Comfy, "version_comfyui");
+                    } else {
+                        self.comfy_strong = true;
+                    }
+                }
+                let drawthings = is_draw_things_json(body) && !declares_comfy;
                 if drawthings {
                     if unproven {
                         self.weak_vote(Dir::WebUI, "drawthings");
@@ -673,20 +747,26 @@ impl ClassifierSink {
                 }
                 if contains_bytes(limited_bytes(body, TEXT_SCAN_LIMIT), b"\"workflow\"") {
                     if unproven {
-                        self.weak_vote(Dir::Comfy, "comfy_recorded");
+                        // 1 レコードから同方向へは最大 1 票（Version 自己申告を優先する）。
+                        if !declares_comfy {
+                            self.weak_vote(Dir::Comfy, "comfy_recorded");
+                        }
                     } else {
                         self.weak_comfy_recorded = true;
                     }
                 }
                 if unproven {
                     // Draw Things が成立した場合は WebUI 方向の票を重ねない。
-                    if !drawthings {
+                    // Version 自己申告時も本文マーカーの票は立てない。
+                    if !drawthings && !declares_comfy {
                         self.observe_av_comment_single(body);
                     }
-                } else {
+                } else if !declares_comfy {
                     self.observe_av_comment(body, false);
                 }
             }
+            // REQ-EXIF-01 の接頭辞 JSON は画像担体に限るため、ここでは Version 自己申告と
+            // 本文マーカーだけを見る（observe_av_comment 内で Version を先に判定する）。
             "ImageDescription" => self.observe_av_comment(body, unproven),
             "Comment" => {
                 if is_novelai_json(body) {
@@ -726,11 +806,19 @@ impl ClassifierSink {
             "parameters" => {
                 if !empty {
                     let has_sui = body.contains("\"sui_image_params\"");
+                    let declares_comfy = declares_comfyui_version(body, VersionWindow::Tail);
                     if unproven {
-                        if has_sui {
+                        if declares_comfy {
+                            self.weak_vote(Dir::Comfy, "version_comfyui");
+                        } else if has_sui {
                             self.weak_vote(Dir::Swarm, "sui_image_params");
                         } else {
                             self.weak_vote(Dir::WebUI, "parameters");
+                        }
+                    } else if declares_comfy {
+                        self.comfy_strong = true;
+                        if has_sui {
+                            self.sui = true;
                         }
                     } else {
                         self.webui_strong = true;
@@ -868,6 +956,168 @@ impl ClassifierSink {
         if self.webui_weak_kinds().len() >= 2 {
             return Some(TargetType::WebUI);
         }
+        None
+    }
+}
+
+/// 走査範囲（本文のどこを Version 欄の検出に使うか）。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum VersionWindow {
+    /// 先頭 64KiB（既存の本文判定窓に揃える）。
+    Head,
+    /// 末尾 64KiB（設定行が末尾側にある担体）。
+    Tail,
+    /// 本文全体（JPEG COM の両マーカー印がある場合のみ）。
+    Whole,
+}
+
+/// REQ-VER-01: A1111 形式本文の設定行が `Version: ComfyUI` を自己申告しているか。
+///
+/// 走査範囲内で行頭が `Steps: ` の最後の行を設定行とし、その行で最後に現れる
+/// `, Version: ` の値（前後の空白・`\r`・NUL を除去）が `ComfyUI` と完全一致する
+/// 場合だけ検出とする。表記揺れ（空白なし・版数併記・小文字）は受けない。
+fn declares_comfyui_version(body: &str, window: VersionWindow) -> bool {
+    // (窓, 先頭が行頭か, 窓の終端で本文を切っているか)
+    let (bytes, first_line_complete, cut_at_end) = match window {
+        VersionWindow::Head => {
+            let bytes = limited_bytes(body, TEXT_SCAN_LIMIT);
+            (bytes, true, bytes.len() < body.len())
+        }
+        VersionWindow::Tail => tail_window(body, TEXT_SCAN_LIMIT),
+        VersionWindow::Whole => (body.as_bytes(), true, false),
+    };
+    // 窓の先頭が行の途中のときだけ、その部分行を捨てる。
+    let mut index = if first_line_complete {
+        0
+    } else {
+        match bytes.iter().position(|&byte| byte == b'\n') {
+            Some(newline) => newline + 1,
+            None => return false,
+        }
+    };
+    // 設定行と、それが窓の最終行かどうか（窓末尾で切れていないか）を記録する。
+    let mut setting_line: Option<(&[u8], bool)> = None;
+    while index < bytes.len() {
+        let line_end = bytes[index..]
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map(|offset| index + offset)
+            .unwrap_or(bytes.len());
+        let terminated = line_end < bytes.len();
+        let line = strip_line_end(&bytes[index..line_end]);
+        if line.starts_with(b"Steps: ") {
+            setting_line = Some((line, !terminated));
+        }
+        index = line_end + 1;
+    }
+    let Some((line, unterminated_tail)) = setting_line else {
+        return false;
+    };
+    // 窓の終端で本文を切っている場合、窓末尾の未終端行は値が途中で切れている可能性が
+    // あるため判定しない（例: `Version: ComfyUI v0.3` が `Version: ComfyUI` の直後で切れる）。
+    // 末尾窓の終端は本文の終端なので、未終端でも完全な行として扱う。
+    if cut_at_end && unterminated_tail {
+        return false;
+    }
+    // 設定行内で最後に現れる `, Version: ` を探す。
+    const MARKER: &[u8] = b", Version: ";
+    let mut value_start = None;
+    let mut cursor = 0;
+    while cursor + MARKER.len() <= line.len() {
+        if &line[cursor..cursor + MARKER.len()] == MARKER {
+            value_start = Some(cursor + MARKER.len());
+        }
+        cursor += 1;
+    }
+    let Some(start) = value_start else {
+        return false;
+    };
+    let rest = &line[start..];
+    let value_end = rest
+        .iter()
+        .position(|&byte| byte == b',')
+        .unwrap_or(rest.len());
+    let value = trim_value_bytes(&rest[..value_end]);
+    value == b"ComfyUI"
+}
+
+/// 行末の `\r` を落とす。
+fn strip_line_end(line: &[u8]) -> &[u8] {
+    let mut end = line.len();
+    while end > 0 && line[end - 1] == b'\r' {
+        end -= 1;
+    }
+    &line[..end]
+}
+
+/// 値の前後の空白・`\r`・NUL を除去する。
+fn trim_value_bytes(value: &[u8]) -> &[u8] {
+    let is_blank = |byte: u8| byte == b' ' || byte == b'\t' || byte == b'\r' || byte == 0;
+    let mut start = 0;
+    while start < value.len() && is_blank(value[start]) {
+        start += 1;
+    }
+    let mut end = value.len();
+    while end > start && is_blank(value[end - 1]) {
+        end -= 1;
+    }
+    &value[start..end]
+}
+
+/// 本文の末尾 `limit` バイト（文字境界を壊さない範囲で）。
+/// 末尾窓。戻り値は (窓, 窓の先頭が行頭か, 窓の終端で本文を切っているか)。
+fn tail_window(text: &str, limit: usize) -> (&[u8], bool, bool) {
+    let bytes = text.as_bytes();
+    if bytes.len() <= limit {
+        return (bytes, true, false);
+    }
+    let mut start = bytes.len() - limit;
+    while start < bytes.len() && (bytes[start] & 0xC0) == 0x80 {
+        start += 1;
+    }
+    // 窓の直前が改行なら、窓の先頭は設定行の行頭に一致している。
+    let at_line_start = start > 0 && bytes[start - 1] == b'\n';
+    (&bytes[start..], at_line_start, false)
+}
+
+/// §REQ-DST-01: `trainedAlgorithmicMedia` の完全一致判定。
+///
+/// 値を trim し末尾スラッシュを除いたうえで `trainedAlgorithmicMedia` と完全一致するか、
+/// `/trainedAlgorithmicMedia` で終わる場合だけ真（大小文字を区別しない）。
+fn is_trained_algorithmic_media(body: &str) -> bool {
+    const NAME: &[u8] = b"trainedAlgorithmicMedia";
+    let trimmed = body.trim().trim_end_matches('/');
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == NAME.len() {
+        return bytes.eq_ignore_ascii_case(NAME);
+    }
+    // `/trainedAlgorithmicMedia` 終端（小文字化コピーを作らずに判定する）。
+    bytes.len() > NAME.len()
+        && bytes[bytes.len() - NAME.len() - 1] == b'/'
+        && bytes[bytes.len() - NAME.len()..].eq_ignore_ascii_case(NAME)
+}
+
+/// REQ-EXIF-01: `workflow:` / `prompt:` 接頭辞（または接頭辞なし）の JSON が
+/// ComfyUI 構造検証を通るか。
+fn is_comfy_prefixed_json(body: &str) -> bool {
+    let trimmed = body.trim_start();
+    let candidate = if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "workflow:") {
+        rest.trim_start()
+    } else if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "prompt:") {
+        rest.trim_start()
+    } else if trimmed.starts_with('{') {
+        trimmed
+    } else {
+        return false;
+    };
+    is_comfy_structure_json(candidate)
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = text.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        Some(&text[prefix.len()..])
+    } else {
         None
     }
 }
@@ -1177,6 +1427,7 @@ mod tests {
     }
 
     /// T-06（REQ-CLS-04）: COM の分類は label 文字列に依存しない。
+    /// 両マーカーの印がある場合は本文の Version 欄だけを追加で確認する。
     #[test]
     fn t06_com_classification_does_not_depend_on_the_label() {
         // label を任意の文字列に変えても、detail の印が同じなら行き先は変わらない。
@@ -1332,6 +1583,22 @@ mod tests {
     }
 
     const BOTH_MARKERS: &str = "a cat\nNegative prompt: blur\nSteps: 20";
+
+    /// 動的に組み立てた本文を持つレコード。
+    fn record_owned(
+        source: Source,
+        label: &'static str,
+        body: String,
+        keyword: Option<&'static str>,
+    ) -> RecordView<'static> {
+        RecordView {
+            source,
+            label: Cow::Borrowed(label),
+            body: Cow::Owned(body),
+            keyword: keyword.map(Cow::Borrowed),
+            detail: None,
+        }
+    }
 
     fn av<'a>(source: Source, body: &'a str, keyword: &'a str) -> RecordView<'a> {
         RecordView {
@@ -1534,7 +1801,7 @@ mod tests {
             av(Source::MatroskaTag, "{}", "WORKFLOW"),
             av(Source::FlacComment, "a cat\nNegative prompt: blur\nSteps: 20", "comment"),
             av_detail(Source::Mp4Xmp, "{}", "prompt", AV_FALLBACK_UNPROVEN),
-            av_detail(Source::Mp4Xmp, "{}", "workflow", AV_FALLBACK_UNPROVEN),
+            av_detail(Source::Mp4Xmp, "\"workflow\"", "UserComment", AV_FALLBACK_UNPROVEN),
         ];
         let mut sink = ClassifierSink::default();
         for record in &records {
@@ -1798,6 +2065,437 @@ mod tests {
                 av_detail(Source::FlacComment, "NovelAI", "software", AV_FALLBACK_UNPROVEN),
             ]),
             TargetType::NovelAI
+        );
+    }
+
+
+    // ---- A1111 形式本文の Version 欄・EXIF JSON・DigitalSourceType ----
+
+    /// 実サンプル形の A1111 本文（設定行の末尾側に Version: ComfyUI）。
+    const COMFY_A1111: &str = "a cat\nNegative prompt: blur\nSteps: 20, Sampler: euler, CFG scale: 8.0, Seed: 123, Size: 1x1, Model hash: abc, Model: x, VAE hash: def, VAE: y, TI hashes: \"\", Version: ComfyUI, Hashes: {\"model\": \"abc\"}";
+    /// 本物の A1111（Version は版数）。
+    const WEBUI_A1111: &str = "a cat\nNegative prompt: blur\nSteps: 20, Sampler: euler, CFG scale: 8.0, Seed: 123, Version: v1.10.1";
+
+    #[test]
+    fn version_comfyui_marks_the_carriers_as_comfyui() {
+        // 1. EXIF UserComment（実サンプル形）。
+        assert_eq!(
+            classify(&[record(Source::JpegExif, "EXIF UserComment", COMFY_A1111, Some("UserComment"))]),
+            TargetType::ComfyUI
+        );
+        // 2. PNG parameters。
+        assert_eq!(
+            classify(&[png("Stable Diffusion (A1111)", COMFY_A1111, "parameters")]),
+            TargetType::ComfyUI
+        );
+        // 4. ImageDescription（両マーカー）。
+        assert_eq!(
+            classify(&[record(
+                Source::JpegExif,
+                "EXIF ImageDescription",
+                COMFY_A1111,
+                Some("ImageDescription")
+            )]),
+            TargetType::ComfyUI
+        );
+        // 5. AIPromptInformation。
+        assert_eq!(
+            classify(&[record(
+                Source::PngXmp,
+                "XMP AIPromptInformation",
+                COMFY_A1111,
+                Some("AIPromptInformation")
+            )]),
+            TargetType::ComfyUI
+        );
+        // 6. JPEG COM 両マーカー。
+        assert_eq!(
+            classify(&[record_with_detail(
+                Source::JpegComment,
+                "Stable Diffusion (A1111)",
+                COMFY_A1111,
+                None,
+                JPEG_COM_A1111_BOTH_MARKERS
+            )]),
+            TargetType::ComfyUI
+        );
+        // 7. AV parameters と AV XMP UserComment。
+        assert_eq!(
+            classify_av(&[av(Source::Mp4Meta, COMFY_A1111, "parameters")]),
+            TargetType::ComfyUI
+        );
+        assert_eq!(
+            classify_av(&[av(Source::Mp4Xmp, COMFY_A1111, "UserComment")]),
+            TargetType::ComfyUI
+        );
+        // 8. CRLF 終端・値の後の末尾空白。
+        let crlf = format!(
+            "{}\r\n",
+            COMFY_A1111.replace(", Hashes: {\"model\": \"abc\"}", ", Hashes: {}, Version: ComfyUI  ")
+        );
+        let owned = [record_owned(Source::JpegExif, "EXIF UserComment", crlf, Some("UserComment"))];
+        assert_eq!(classify(&owned), TargetType::ComfyUI);
+    }
+
+    #[test]
+    fn version_field_negative_cases() {
+        // 10. 引用行の後に実設定行（Version: v1.10.1）がある → WebUI。
+        let quoted = "a cat\nNegative prompt: blur\nSteps: 20, Version: ComfyUI\nSteps: 20, Sampler: euler, Version: v1.10.1";
+        assert_eq!(
+            classify(&[record(Source::JpegExif, "EXIF UserComment", quoted, Some("UserComment"))]),
+            TargetType::WebUI
+        );
+        // 参考: 本物の A1111（Version は版数）は WebUI のまま。
+        assert_eq!(
+            classify(&[record(
+                Source::JpegExif,
+                "EXIF UserComment",
+                WEBUI_A1111,
+                Some("UserComment")
+            )]),
+            TargetType::WebUI
+        );
+        // 11. Version 欄が無い → WebUI 中。
+        assert_eq!(
+            classify(&[record(
+                Source::JpegExif,
+                "EXIF UserComment",
+                "a cat\nNegative prompt: blur\nSteps: 20, Sampler: euler",
+                Some("UserComment")
+            )]),
+            TargetType::WebUI
+        );
+        // 12. 表記揺れは受けない（版数併記・空白なし・小文字）。
+        for body in [
+            "a cat\nNegative prompt: blur\nSteps: 20, Version: ComfyUI v0.3",
+            "a cat\nNegative prompt: blur\nSteps: 20, Version:ComfyUI",
+            "a cat\nNegative prompt: blur\nSteps: 20, Version: comfyui",
+        ] {
+            assert_eq!(
+                classify(&[record(Source::JpegExif, "EXIF UserComment", body, Some("UserComment"))]),
+                TargetType::WebUI,
+                "{body}"
+            );
+        }
+        // 13. JPEG COM 片マーカーは本文を読まない。
+        assert_eq!(
+            classify(&[record_with_detail(
+                Source::JpegComment,
+                "Stable Diffusion (A1111)",
+                COMFY_A1111,
+                None,
+                JPEG_COM_A1111_ONE_MARKER
+            )]),
+            TargetType::None
+        );
+        // 14. Trailing / PngUnproven は弱票のまま。
+        assert_eq!(
+            classify(&[record(Source::Trailing, "Trailing Data (after IEND)", COMFY_A1111, None)]),
+            TargetType::None
+        );
+        assert_eq!(
+            classify(&[record(
+                Source::PngUnproven,
+                "Stable Diffusion (A1111)",
+                COMFY_A1111,
+                Some("parameters")
+            )]),
+            TargetType::None
+        );
+        // 15. PNG Comment は範囲外（未仕分けのまま）。
+        assert_eq!(
+            classify(&[png("Comment", COMFY_A1111, "Comment")]),
+            TargetType::None
+        );
+    }
+
+    #[test]
+    fn unproven_av_version_is_a_weak_vote_only() {
+        // 16. 単独では確定しない。
+        assert_eq!(
+            classify_av(&[av_detail(
+                Source::Mp4Meta,
+                COMFY_A1111,
+                "parameters",
+                AV_FALLBACK_UNPROVEN
+            )]),
+            TargetType::None
+        );
+        // 同一本文から WebUI 方向の票を立てない（WebUI 票が 1 種だけでは確定しない）。
+        assert_eq!(
+            classify_av(&[
+                av_detail(Source::Mp4Meta, COMFY_A1111, "parameters", AV_FALLBACK_UNPROVEN),
+                av_detail(Source::Mp4Xmp, "x", "AIPromptInformation", AV_FALLBACK_UNPROVEN),
+            ]),
+            TargetType::None
+        );
+        // ComfyUI 方向の別種と複合すれば確定する。
+        assert_eq!(
+            classify_av(&[
+                av_detail(Source::Mp4Meta, COMFY_A1111, "parameters", AV_FALLBACK_UNPROVEN),
+                av_detail(Source::Mp4Meta, "{}", "workflow", AV_FALLBACK_UNPROVEN),
+            ]),
+            TargetType::ComfyUI
+        );
+    }
+
+    #[test]
+    fn version_outside_the_window_is_not_detected() {
+        // 17. 先頭 64KiB の外に設定行がある UserComment は未仕分けのまま。
+        let mut body = String::from("a cat\n");
+        body.push_str(&"z".repeat(TEXT_SCAN_LIMIT));
+        body.push_str("\nNegative prompt: blur\nSteps: 20, Version: ComfyUI");
+        let records = [RecordView {
+            source: Source::JpegExif,
+            label: Cow::Borrowed("EXIF UserComment"),
+            body: Cow::Owned(body),
+            keyword: Some(Cow::Borrowed("UserComment")),
+            detail: None,
+        }];
+        assert_eq!(classify(&records), TargetType::None);
+    }
+
+    #[test]
+    fn version_comfyui_wins_by_the_existing_priority() {
+        // 18. NovelAI パックと同居 → ComfyUI。
+        let pack = format!("{{\"Comment\":\"{{}}\",\"Description\":\"a cat\"}}\n{}", COMFY_A1111);
+        let owned = [record_owned(Source::JpegExif, "EXIF UserComment", pack, Some("UserComment"))];
+        assert_eq!(classify(&owned), TargetType::ComfyUI);
+        // 19. sui_image_params 含有 → SwarmUI。
+        let sui = format!("{}\n\"sui_image_params\"", COMFY_A1111);
+        assert_eq!(
+            classify(&[png("A1111", &sui, "parameters")]),
+            TargetType::SwarmUI
+        );
+    }
+
+    #[test]
+    fn exif_json_carriers_mark_comfyui() {
+        let workflow = "{\"nodes\":[],\"links\":[]}";
+        let prompt = "{\"1\":{\"class_type\":\"KSampler\"}}";
+        let lowercase = format!("workflow:{}", workflow);
+        let prompt_prefix = format!("prompt: {}", prompt);
+        let no_version = "a cat\nNegative prompt: blur\nSteps: 20, Sampler: euler";
+        // 20. Model=prompt:{...} / Make=workflow:{...}、UserComment は Version 無し。
+        let with_json = [
+            record_owned(Source::JpegExif, "EXIF Model", prompt_prefix, Some("Model")),
+            record_owned(Source::JpegExif, "EXIF Make", lowercase, Some("Make")),
+            record(Source::JpegExif, "EXIF UserComment", no_version, Some("UserComment")),
+        ];
+        assert_eq!(classify(&with_json), TargetType::ComfyUI);
+        // 大文字接頭辞＋空白形。
+        assert_eq!(
+            classify(&[record(
+                Source::JpegExif,
+                "EXIF Model",
+                "Workflow: {\"nodes\":[],\"links\":[]}",
+                Some("Model")
+            )]),
+            TargetType::ComfyUI
+        );
+        // 21. ULTools 形（接頭辞なし生 JSON）。
+        assert_eq!(
+            classify(&[
+                record(Source::JpegExif, "EXIF Make", prompt, Some("Make")),
+                record(Source::JpegExif, "EXIF ImageDescription", workflow, Some("ImageDescription")),
+                record(Source::JpegExif, "EXIF UserComment", no_version, Some("UserComment")),
+            ]),
+            TargetType::ComfyUI
+        );
+    }
+
+    #[test]
+    fn exif_json_carrier_validates_the_structure() {
+        let workflow_with_markers =
+            "workflow:{\"nodes\":[],\"links\":[],\"note\":\"a cat\\nNegative prompt: blur\\nSteps: 20\"}";
+        // 21b. 接頭辞＋構造検証を通る JSON は ComfyUI。
+        assert_eq!(
+            classify(&[record(
+                Source::JpegExif,
+                "EXIF ImageDescription",
+                workflow_with_markers,
+                Some("ImageDescription")
+            )]),
+            TargetType::ComfyUI
+        );
+        // 接頭辞のみで JSON でない → 現行挙動（ImageDescription は両マーカーで WebUI 中、
+        // Model は sui 部分一致のみ）。
+        assert_eq!(
+            classify(&[record(
+                Source::JpegExif,
+                "EXIF ImageDescription",
+                "workflow: not json\nNegative prompt: blur\nSteps: 20",
+                Some("ImageDescription")
+            )]),
+            TargetType::WebUI
+        );
+        assert_eq!(
+            classify(&[record(
+                Source::JpegExif,
+                "EXIF Model",
+                "workflow: not json\nNegative prompt: blur\nSteps: 20",
+                Some("Model")
+            )]),
+            TargetType::None
+        );
+        // 構造検証を通らない任意 JSON → 現行（未仕分け）。
+        assert_eq!(
+            classify(&[record(
+                Source::JpegExif,
+                "EXIF Model",
+                "prompt:{\"caption\":\"a cat\"}",
+                Some("Model")
+            )]),
+            TargetType::None
+        );
+        // 空オブジェクト workflow:{} → 現行（未仕分け）。
+        assert_eq!(
+            classify(&[record(Source::JpegExif, "EXIF Model", "workflow:{}", Some("Model"))]),
+            TargetType::None
+        );
+    }
+
+    #[test]
+    fn digital_source_type_requires_an_exact_match() {
+        // 22. 合成宣言は拾わない。
+        for body in [
+            "http://cv.iptc.org/newscodes/digitalsourcetype/compositeWithTrainedAlgorithmicMedia",
+            "compositeWithTrainedAlgorithmicMedia",
+        ] {
+            assert_eq!(
+                classify(&[record(
+                    Source::JpegXmp,
+                    "XMP DigitalSourceType",
+                    body,
+                    Some("DigitalSourceType")
+                )]),
+                TargetType::None,
+                "{body}"
+            );
+            assert_eq!(
+                classify_av(&[av(Source::Mp4Xmp, body, "DigitalSourceType")]),
+                TargetType::None,
+                "{body}"
+            );
+        }
+        // 完全一致・末尾一致は WebUI（画像・AV 両経路）。
+        assert_eq!(
+            classify(&[record(
+                Source::JpegXmp,
+                "XMP DigitalSourceType",
+                "http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia",
+                Some("DigitalSourceType")
+            )]),
+            TargetType::WebUI
+        );
+        assert_eq!(
+            classify_av(&[av(
+                Source::Mp4Xmp,
+                "http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia/",
+                "DigitalSourceType"
+            )]),
+            TargetType::WebUI
+        );
+    }
+
+
+    #[test]
+    fn version_window_handles_alignment_and_truncation() {
+        // 本文 1 行（改行なし）の先頭が設定行でも検出する（末尾窓を使う parameters）。
+        assert_eq!(
+            classify(&[png("A1111", "Steps: 20, Version: ComfyUI", "parameters")]),
+            TargetType::ComfyUI
+        );
+        // 末尾窓の開始位置がちょうど設定行の行頭に一致する場合も検出する。
+        let mut setting = String::from("Steps: 20, Version: ComfyUI, Pad: ");
+        setting.push_str(&"x".repeat(TEXT_SCAN_LIMIT - setting.len()));
+        assert_eq!(setting.len(), TEXT_SCAN_LIMIT);
+        let exact = format!("{}\n{}", "p".repeat(11), setting);
+        let owned = [record_owned(Source::PngText, "Stable Diffusion (A1111)", exact, Some("parameters"))];
+        assert_eq!(classify(&owned), TargetType::ComfyUI);
+
+        // 先頭窓の終端で値が切れる場合（`ComfyUI v0.3` の直後で切れる）は検出しない。
+        let head_line = "Steps: 20, Version: ComfyUI";
+        let mut body = "y".repeat(TEXT_SCAN_LIMIT - 1 - head_line.len());
+        body.push('\n');
+        body.push_str(head_line);
+        body.push_str(" v0.3");
+        assert_eq!(body.as_bytes()[TEXT_SCAN_LIMIT - 1], b'I');
+        let owned = [record_owned(Source::JpegExif, "EXIF UserComment", body, Some("UserComment"))];
+        assert_eq!(classify(&owned), TargetType::None);
+    }
+
+    #[test]
+    fn version_value_terminated_by_nul_padding_is_detected() {
+        let body = format!("{}\0\0\0", COMFY_A1111.replace(", Hashes: {\"model\": \"abc\"}", ", Hashes: {}, Version: ComfyUI"));
+        let owned = [record_owned(Source::JpegExif, "EXIF UserComment", body, Some("UserComment"))];
+        assert_eq!(classify(&owned), TargetType::ComfyUI);
+    }
+
+    #[test]
+    fn exif_json_carriers_are_each_sufficient_alone() {
+        let workflow = "{\"nodes\":[],\"links\":[]}";
+        let prompt = "{\"1\":{\"class_type\":\"KSampler\"}}";
+        for (keyword, body) in [
+            ("Make", format!("workflow:{}", workflow)),
+            ("Model", format!("prompt: {}", prompt)),
+            ("ImageDescription", workflow.to_string()),
+        ] {
+            let owned = [record_owned(Source::JpegExif, "EXIF", body, Some(keyword))];
+            assert_eq!(classify(&owned), TargetType::ComfyUI, "{keyword}");
+        }
+    }
+
+    #[test]
+    fn version_comfyui_beats_the_novelai_pack_only_when_present() {
+        let pack = "{\"Comment\":\"{}\",\"Description\":\"a cat\"}";
+        // Version 無しの対照: パックのみなら NovelAI。
+        assert_eq!(
+            classify(&[record(Source::JpegExif, "EXIF UserComment", pack, Some("UserComment"))]),
+            TargetType::NovelAI
+        );
+        let with_version = format!("{}\nSteps: 20, Version: ComfyUI", pack);
+        let owned = [record_owned(Source::JpegExif, "EXIF UserComment", with_version, Some("UserComment"))];
+        assert_eq!(classify(&owned), TargetType::ComfyUI);
+    }
+
+    #[test]
+    fn unproven_version_vote_is_not_merged_with_comfy_recorded() {
+        // 1 レコードに Version と "workflow" 文字列が同居しても ComfyUI 方向は 1 票。
+        let both = format!("{}\n\"workflow\"", COMFY_A1111);
+        assert_eq!(
+            classify_av(&[av_detail(Source::Mp4Xmp, &both, "UserComment", AV_FALLBACK_UNPROVEN)]),
+            TargetType::None
+        );
+        // 別レコードなら kinds が異なるため 2 票で確定する（既存種に畳まれていない）。
+        assert_eq!(
+            classify_av(&[
+                av_detail(Source::Mp4Meta, COMFY_A1111, "parameters", AV_FALLBACK_UNPROVEN),
+                av_detail(Source::Mp4Xmp, "\"workflow\"", "UserComment", AV_FALLBACK_UNPROVEN),
+            ]),
+            TargetType::ComfyUI
+        );
+    }
+
+    #[test]
+    fn av_digital_source_type_requires_an_exact_match_on_the_non_xmp_path() {
+        // Mp4Meta（非 XMP）でも合成宣言は拾わない。
+        assert_eq!(
+            classify_av(&[av(
+                Source::Mp4Meta,
+                "http://cv.iptc.org/newscodes/digitalsourcetype/compositeWithTrainedAlgorithmicMedia",
+                "digitalsourcetype"
+            )]),
+            TargetType::None
+        );
+        // 完全一致・末尾一致は WebUI。
+        assert_eq!(
+            classify_av(&[av(
+                Source::Mp4Meta,
+                "http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia",
+                "digitalsourcetype"
+            )]),
+            TargetType::WebUI
         );
     }
 
