@@ -430,7 +430,13 @@ impl RecordSink for ClassifierSink {
                     }
                 }
                 Some(JPEG_COM_A1111_ONE_MARKER) => self.weak_webui_jpeg_com = true,
-                _ => {}
+                _ => {
+                    // NovelAI 設定 JSON の COM は PNG の Comment キーワード経路と同じ
+                    // 値検証・同じ強さ（novelai_strong）で判定する。
+                    if is_novelai_json(body) {
+                        self.novelai_strong = true;
+                    }
+                }
             }
         }
 
@@ -2631,4 +2637,94 @@ mod tests {
         );
     }
 
+}
+
+#[cfg(test)]
+mod jpeg_com_novelai_tests {
+    use super::*;
+    use std::borrow::Cow;
+
+    fn jpeg_com(body: &str) -> RecordView<'_> {
+        RecordView {
+            source: Source::JpegComment,
+            label: Cow::Borrowed("JPEG Comment"),
+            body: Cow::Borrowed(body),
+            keyword: None,
+            detail: None,
+        }
+    }
+
+    fn classify_records(records: &[RecordView<'_>]) -> TargetType {
+        let mut sink = ClassifierSink::default();
+        for record in records {
+            sink.on_record(record);
+        }
+        sink.decide().unwrap_or(TargetType::None)
+    }
+
+    /// NovelAI 設定 JSON の JPEG COM は NovelAI と判定する（PNG Comment 経路と同じ強さ）。
+    #[test]
+    fn novelai_json_in_jpeg_comment_is_novelai() {
+        let body = "{\"prompt\": \"1girl, solo\", \"uc\": \"lowres\", \"steps\": 28, \"sampler\": \"k_euler_ancestral\"}";
+        assert_eq!(classify_records(&[jpeg_com(body)]), TargetType::NovelAI);
+        // Comment（文字列）＋Description のパック形も NovelAI。
+        let pack = "{\"Comment\": \"{}\", \"Description\": \"1girl\"}";
+        assert_eq!(classify_records(&[jpeg_com(pack)]), TargetType::NovelAI);
+    }
+
+    /// NovelAI 設定 JSON でない JSON の COM はシグナルを立てない。
+    #[test]
+    fn non_novelai_json_in_jpeg_comment_is_unknown() {
+        assert_eq!(
+            classify_records(&[jpeg_com("{\"foo\": \"bar\"}")]),
+            TargetType::None
+        );
+        // キーは 1 つだけ（値検証を通らない）。
+        assert_eq!(
+            classify_records(&[jpeg_com("{\"steps\": 20}")]),
+            TargetType::None
+        );
+    }
+
+    /// 通常テキストの COM はシグナルを立てない。
+    #[test]
+    fn plain_text_in_jpeg_comment_is_unknown() {
+        assert_eq!(
+            classify_records(&[jpeg_com("made with some image editor")]),
+            TargetType::None
+        );
+    }
+
+    /// A1111 形式の COM は従来どおりの判定（マーカーの印で決まる）。
+    #[test]
+    fn a1111_marked_jpeg_comment_keeps_the_existing_behavior() {
+        let record_with_detail = |body: &'static str, detail: &'static str| RecordView {
+            source: Source::JpegComment,
+            label: Cow::Borrowed("Stable Diffusion (A1111)"),
+            body: Cow::Borrowed(body),
+            keyword: None,
+            detail: Some(Cow::Borrowed(detail)),
+        };
+        // 両マーカー → WebUI。
+        assert_eq!(
+            classify_records(&[record_with_detail(
+                "a cat\nNegative prompt: blur\nSteps: 20",
+                JPEG_COM_A1111_BOTH_MARKERS
+            )]),
+            TargetType::WebUI
+        );
+        // 片マーカー → 弱票のみで未仕分け。
+        assert_eq!(
+            classify_records(&[record_with_detail(
+                "Steps: 20 photo comment",
+                JPEG_COM_A1111_ONE_MARKER
+            )]),
+            TargetType::None
+        );
+        // 印が無い COM は本文が A1111 形式でも A1111 経路では評価しない。
+        assert_eq!(
+            classify_records(&[jpeg_com("a cat\nNegative prompt: blur\nSteps: 20")]),
+            TargetType::None
+        );
+    }
 }
