@@ -122,41 +122,40 @@ const NOVELAI_DISTINCTIVE_KEYS: &[&str] = &[
     "cfg_rescale",
 ];
 
-/// JPEG COM の NovelAI 設定 JSON 判定。
-///
-/// PNG `Comment` の `is_novelai_json` に加えて、NovelAI 固有キーを 1 つ以上要求する
-/// （汎用 2 キーだけの JSON や Draw Things 形式の JSON を NovelAI にしない）。
-/// `Comment`（文字列）＋`Description` のパック形は構造特異性が高いのでそのまま成立とする。
-fn is_novelai_json_in_comment(body: &str) -> bool {
-    let Some(Value::Object(map)) = parse_json(body) else {
-        return false;
-    };
-    if map.get("Comment").is_some_and(Value::is_string) && map.contains_key("Description") {
-        return true;
-    }
-    let matched = NOVELAI_SETTING_KEYS
+/// 設定 JSON のトップレベルにある NovelAI 設定キーの数。
+fn novelai_setting_key_count(map: &serde_json::Map<String, Value>) -> usize {
+    NOVELAI_SETTING_KEYS
         .iter()
         .filter(|key| map.contains_key(**key))
-        .count();
-    matched >= 2
-        && NOVELAI_DISTINCTIVE_KEYS
-            .iter()
-            .any(|key| map.contains_key(*key))
+        .count()
 }
 
+/// U-8: Stealth の NovelAI は Comment（JSON 文字列）＋ Description のパックでも成立する。
+fn is_novelai_pack(map: &serde_json::Map<String, Value>) -> bool {
+    map.get("Comment").is_some_and(Value::is_string) && map.contains_key("Description")
+}
+
+/// PNG `Comment` キーワードなど、担体自体が素性の裏付けになる場合の NovelAI 設定 JSON 判定。
 fn is_novelai_json(body: &str) -> bool {
     let Some(Value::Object(map)) = parse_json(body) else {
         return false;
     };
-    let matched = NOVELAI_SETTING_KEYS
-        .iter()
-        .filter(|key| map.contains_key(**key))
-        .count();
-    if matched >= 2 {
-        return true;
-    }
-    // U-8: Stealth の NovelAI は Comment（JSON 文字列）＋ Description のパックでも成立する。
-    map.get("Comment").is_some_and(Value::is_string) && map.contains_key("Description")
+    novelai_setting_key_count(&map) >= 2 || is_novelai_pack(&map)
+}
+
+/// JPEG COM の NovelAI 設定 JSON 判定。
+///
+/// COM は任意のツールが書く汎用欄で素性の裏付けが無いため、PNG `Comment` の
+/// `is_novelai_json` に加えて NovelAI 固有キーを 1 つ以上要求し、パック形の免除も行わない
+/// （汎用 2 キーだけの JSON や Draw Things 形式の JSON を NovelAI にしない）。
+fn is_novelai_json_in_comment(body: &str) -> bool {
+    let Some(Value::Object(map)) = parse_json(body) else {
+        return false;
+    };
+    novelai_setting_key_count(&map) >= 2
+        && NOVELAI_DISTINCTIVE_KEYS
+            .iter()
+            .any(|key| map.contains_key(*key))
 }
 
 /// REQ-CLS-05／U-8: Stealth 本文が ComfyUI の構造（workflow JSON／API 形式 prompt）か。
@@ -2714,9 +2713,29 @@ mod jpeg_com_novelai_tests {
     #[test]
     fn novelai_json_in_jpeg_comment_is_novelai() {
         assert_eq!(classify_records(&[jpeg_com(NOVELAI_COM)]), TargetType::NovelAI);
-        // Comment（文字列）＋Description のパック形も NovelAI。
+    }
+
+    /// COM はパック形（Comment＋Description）でも固有キーが無ければ NovelAI にしない。
+    /// PNG の Comment キーワード経路ではパック形は従来どおり成立する。
+    #[test]
+    fn pack_json_in_jpeg_comment_needs_distinctive_keys() {
         let pack = "{\"Comment\": \"{}\", \"Description\": \"1girl\"}";
-        assert_eq!(classify_records(&[jpeg_com(pack)]), TargetType::NovelAI);
+        assert_eq!(classify_records(&[jpeg_com(pack)]), TargetType::None);
+        // 固有キーが無いので、COM では汎用 2 キー扱いにもならない。
+        let pack_with_distinct = "{\"Comment\": \"{}\", \"Description\": \"1girl\", \"sm_dyn\": true}";
+        assert_eq!(
+            classify_records(&[jpeg_com(pack_with_distinct)]),
+            TargetType::None
+        );
+        // PNG Comment 経路（担体が素性の裏付け）ではパック形は従来どおり NovelAI。
+        let png_comment = RecordView {
+            source: Source::PngText,
+            label: Cow::Borrowed("Comment"),
+            body: Cow::Borrowed(pack),
+            keyword: Some(Cow::Borrowed("Comment")),
+            detail: None,
+        };
+        assert_eq!(classify_records(&[png_comment]), TargetType::NovelAI);
     }
 
     /// 汎用キーだけの JSON や Draw Things 形式の JSON は NovelAI にしない。
@@ -2746,6 +2765,68 @@ mod jpeg_com_novelai_tests {
             detail: None,
         };
         assert_eq!(classify_records(&[xmp, jpeg_com(draw_things)]), TargetType::WebUI);
+    }
+
+    /// 汎用 2 キー + 固有キー 1 つで成立し、固有キーが 1 つだけ（設定キー合計 1）では
+    /// 成立しないなど、固有キー要求の境界を固定する。
+    #[test]
+    fn novelai_json_distinctive_key_boundaries() {
+        // 設定キー合計 2（汎用 1 + 固有 1）→ 成立。
+        assert_eq!(
+            classify_records(&[jpeg_com("{\"seed\":1,\"sm\":true}")]),
+            TargetType::NovelAI
+        );
+        // 設定キー合計 2（固有 2）→ 成立。
+        assert_eq!(
+            classify_records(&[jpeg_com("{\"sm\":true,\"sm_dyn\":true}")]),
+            TargetType::NovelAI
+        );
+        // 固有キー 1 つだけ（設定キー合計 1）→ 不成立。
+        assert_eq!(
+            classify_records(&[jpeg_com("{\"sm_dyn\":true}")]),
+            TargetType::None
+        );
+        // 固有キー + 設定キーでないキー 1 つ（合計 1）→ 不成立。
+        assert_eq!(
+            classify_records(&[jpeg_com("{\"prompt\":\"a cat\",\"sm\":true}")]),
+            TargetType::None
+        );
+        // 汎用キー 4 つでも固有キーが無ければ不成立。
+        assert_eq!(
+            classify_records(&[jpeg_com(
+                "{\"seed\":1,\"steps\":20,\"sampler\":\"euler\",\"scale\":7,\"uc\":\"blur\"}"
+            )]),
+            TargetType::None
+        );
+        // 固有キーの各キーが 1 つでも効く（汎用 1 キーとの組み合わせ）。
+        for key in ["noise_schedule", "sm", "sm_dyn", "n_samples", "cfg_rescale"] {
+            let body = format!("{{\"seed\":1,\"{key}\":1}}");
+            assert_eq!(
+                classify_records(&[jpeg_com(&body)]),
+                TargetType::NovelAI,
+                "{key}"
+            );
+        }
+    }
+
+    /// 片マーカー印の弱票（weak_webui_jpeg_com）は、別レコードの WebUI 弱票と複合して
+    /// 初めて WebUI に確定する（単独では未仕分け）。
+    #[test]
+    fn one_marker_comment_weak_vote_combines_with_another_webui_vote() {
+        let one_marker = jpeg_com_with_detail("Steps: 20 photo comment", Some(JPEG_COM_A1111_ONE_MARKER));
+        assert_eq!(classify_records(&[one_marker.clone()]), TargetType::None);
+        // 別レコードの WebUI 弱票（Steps のみ）と複合して 2 票になる。
+        let steps_weak = RecordView {
+            source: Source::PngXmp,
+            label: Cow::Borrowed("XMP UserComment"),
+            body: Cow::Borrowed("a cat\nSteps: 20"),
+            keyword: Some(Cow::Borrowed("UserComment")),
+            detail: None,
+        };
+        assert_eq!(
+            classify_records(&[one_marker, steps_weak]),
+            TargetType::WebUI
+        );
     }
 
     /// prompt 内のマーカー文字列で A1111 の印が付いても、NovelAI JSON なら NovelAI と判定する。
@@ -2800,17 +2881,17 @@ mod jpeg_com_novelai_tests {
             keyword: Some(Cow::Borrowed("AIPromptInformation")),
             detail: None,
         };
-        let webui_medium = RecordView {
-            source: Source::PngXmp,
-            label: Cow::Borrowed("XMP Description"),
-            body: Cow::Borrowed("a cat"),
-            keyword: Some(Cow::Borrowed("description")),
-            detail: None,
-        };
+        assert_eq!(classify_records(&[webui_strong.clone()]), TargetType::WebUI);
         assert_eq!(
             classify_records(&[webui_strong, jpeg_com(NOVELAI_COM)]),
             TargetType::NovelAI
         );
+        // webui_medium は別レコードの A1111 本文（両マーカー印）で作る。
+        let webui_medium = jpeg_com_with_detail(
+            "a cat\nNegative prompt: blur\nSteps: 20",
+            Some(JPEG_COM_A1111_BOTH_MARKERS),
+        );
+        assert_eq!(classify_records(&[webui_medium.clone()]), TargetType::WebUI);
         assert_eq!(
             classify_records(&[
                 webui_medium,
