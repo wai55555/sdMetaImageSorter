@@ -112,6 +112,38 @@ fn match_ai_tool(body: &str) -> Option<AiToolHit> {
 }
 
 /// REQ-CLS-01／U-1: 本文が NovelAI 設定 JSON として検証を通るか。
+/// NovelAI の設定に固有のキー。JPEG COM は任意のツールが書く汎用欄なので、
+/// 汎用キー（`seed` / `steps` 等）だけの一致では確定させない。
+const NOVELAI_DISTINCTIVE_KEYS: &[&str] = &[
+    "noise_schedule",
+    "sm",
+    "sm_dyn",
+    "n_samples",
+    "cfg_rescale",
+];
+
+/// JPEG COM の NovelAI 設定 JSON 判定。
+///
+/// PNG `Comment` の `is_novelai_json` に加えて、NovelAI 固有キーを 1 つ以上要求する
+/// （汎用 2 キーだけの JSON や Draw Things 形式の JSON を NovelAI にしない）。
+/// `Comment`（文字列）＋`Description` のパック形は構造特異性が高いのでそのまま成立とする。
+fn is_novelai_json_in_comment(body: &str) -> bool {
+    let Some(Value::Object(map)) = parse_json(body) else {
+        return false;
+    };
+    if map.get("Comment").is_some_and(Value::is_string) && map.contains_key("Description") {
+        return true;
+    }
+    let matched = NOVELAI_SETTING_KEYS
+        .iter()
+        .filter(|key| map.contains_key(**key))
+        .count();
+    matched >= 2
+        && NOVELAI_DISTINCTIVE_KEYS
+            .iter()
+            .any(|key| map.contains_key(*key))
+}
+
 fn is_novelai_json(body: &str) -> bool {
     let Some(Value::Object(map)) = parse_json(body) else {
         return false;
@@ -417,20 +449,35 @@ impl RecordSink for ClassifierSink {
 
         if record.source == Source::JpegComment {
             // REQ-CLS-04: 表示ラベル（label）ではなく、fast_meta が渡す構造化された印で判定する。
-            // 両マーカーの印がある場合に限り、本文の設定行で `Version: ComfyUI` を確認する
-            // （Version 欄の確認のみ本文可。片マーカー・印無しでは本文を読まない）。
-            // 両マーカーあり＝中、片方のみ＝弱（REQ-API-01）。
+            // 既知の印は「両マーカー」「片マーカー」「印なし」の 3 つだけとし、未知の印は
+            // 無効（何も立てない。将来 fast_meta が COM に別の印を追加しても素通りさせない）。
+            // 既知の印の範囲では、印の有無によらず NovelAI 設定 JSON（固有キー付き）を
+            // 先に評価する。A1111 形式本文は JSON ではないため既存の印の判定と競合しない。
             // REQ-VER-05: 両マーカーの印がある場合に限り、本文の設定行で Version 欄を確認する。
             match record.detail.as_deref() {
+                None => {
+                    if is_novelai_json_in_comment(body) {
+                        self.novelai_strong = true;
+                    }
+                }
                 Some(JPEG_COM_A1111_BOTH_MARKERS) => {
-                    if declares_comfyui_version(body, VersionWindow::Whole) {
+                    if is_novelai_json_in_comment(body) {
+                        self.novelai_strong = true;
+                    } else if declares_comfyui_version(body, VersionWindow::Whole) {
                         self.comfy_strong = true;
                     } else {
                         self.webui_medium = true;
                     }
                 }
-                Some(JPEG_COM_A1111_ONE_MARKER) => self.weak_webui_jpeg_com = true,
-                _ => {}
+                Some(JPEG_COM_A1111_ONE_MARKER) => {
+                    if is_novelai_json_in_comment(body) {
+                        self.novelai_strong = true;
+                    } else {
+                        self.weak_webui_jpeg_com = true;
+                    }
+                }
+                // 未知の印は無効シグナル（何も立てない）。
+                Some(_) => {}
             }
         }
 
@@ -2631,4 +2678,171 @@ mod tests {
         );
     }
 
+}
+
+#[cfg(test)]
+mod jpeg_com_novelai_tests {
+    use super::*;
+    use std::borrow::Cow;
+
+    /// 実サンプル形の NovelAI 設定 JSON（固有キーを含む）。
+    const NOVELAI_COM: &str = r#"{"prompt": "1girl, solo", "uc": "lowres", "steps": 28, "sampler": "k_euler_ancestral", "seed": 1, "sm": true, "sm_dyn": true, "noise_schedule": "karras", "n_samples": 1, "cfg_rescale": 0}"#;
+
+    fn jpeg_com_with_detail<'a>(body: &'a str, detail: Option<&'a str>) -> RecordView<'a> {
+        RecordView {
+            source: Source::JpegComment,
+            label: Cow::Borrowed("JPEG Comment"),
+            body: Cow::Borrowed(body),
+            keyword: None,
+            detail: detail.map(Cow::Borrowed),
+        }
+    }
+
+    fn jpeg_com(body: &str) -> RecordView<'_> {
+        jpeg_com_with_detail(body, None)
+    }
+
+    fn classify_records(records: &[RecordView<'_>]) -> TargetType {
+        let mut sink = ClassifierSink::default();
+        for record in records {
+            sink.on_record(record);
+        }
+        sink.decide().unwrap_or(TargetType::None)
+    }
+
+    /// NovelAI 設定 JSON（固有キー付き）の JPEG COM は NovelAI と判定する。
+    #[test]
+    fn novelai_json_in_jpeg_comment_is_novelai() {
+        assert_eq!(classify_records(&[jpeg_com(NOVELAI_COM)]), TargetType::NovelAI);
+        // Comment（文字列）＋Description のパック形も NovelAI。
+        let pack = "{\"Comment\": \"{}\", \"Description\": \"1girl\"}";
+        assert_eq!(classify_records(&[jpeg_com(pack)]), TargetType::NovelAI);
+    }
+
+    /// 汎用キーだけの JSON や Draw Things 形式の JSON は NovelAI にしない。
+    #[test]
+    fn generic_or_draw_things_json_in_jpeg_comment_is_not_novelai() {
+        // 汎用 2 キーだけ。
+        assert_eq!(
+            classify_records(&[jpeg_com("{\"seed\":1,\"steps\":20}")]),
+            TargetType::None
+        );
+        // 汎用 3 キー（固有キーなし）。
+        assert_eq!(
+            classify_records(&[jpeg_com("{\"steps\":28,\"sampler\":\"k_euler_ancestral\",\"seed\":1}")]),
+            TargetType::None
+        );
+        // Draw Things 形式（c/uc/steps/sampler/seed）。固有キーなし。
+        let draw_things = "{\"c\":\"a cat\",\"uc\":\"blur\",\"steps\":20,\"sampler\":\"euler\",\"seed\":1}";
+        assert_eq!(classify_records(&[jpeg_com(draw_things)]), TargetType::None);
+        // XMP の Draw Things 検証（WebUI 強）と同居しても NovelAI に反転しない。
+        let xmp = RecordView {
+            source: Source::PngXmp,
+            label: Cow::Borrowed("XMP UserComment"),
+            body: Cow::Borrowed(
+                "{\"c\":\"a cat\",\"uc\":\"blur\",\"steps\":20,\"sampler\":\"euler\",\"seed\":1,\"size\":\"512x512\"}",
+            ),
+            keyword: Some(Cow::Borrowed("UserComment")),
+            detail: None,
+        };
+        assert_eq!(classify_records(&[xmp, jpeg_com(draw_things)]), TargetType::WebUI);
+    }
+
+    /// prompt 内のマーカー文字列で A1111 の印が付いても、NovelAI JSON なら NovelAI と判定する。
+    #[test]
+    fn novelai_json_with_marker_text_in_prompt_is_still_novelai() {
+        let body = r#"{"prompt": "Steps: 20, Negative prompt: blur, a cat", "uc": "lowres", "steps": 28, "sampler": "k_euler_ancestral", "sm_dyn": true}"#;
+        // 片マーカーの印。
+        assert_eq!(
+            classify_records(&[jpeg_com_with_detail(body, Some(JPEG_COM_A1111_ONE_MARKER))]),
+            TargetType::NovelAI
+        );
+        // 両マーカーの印でも NovelAI。
+        assert_eq!(
+            classify_records(&[jpeg_com_with_detail(body, Some(JPEG_COM_A1111_BOTH_MARKERS))]),
+            TargetType::NovelAI
+        );
+    }
+
+    /// NovelAI でない JSON や通常テキストの COM はシグナルを立てない。
+    #[test]
+    fn non_novelai_json_and_plain_text_in_jpeg_comment_are_unknown() {
+        assert_eq!(
+            classify_records(&[jpeg_com("{\"foo\": \"bar\"}")]),
+            TargetType::None
+        );
+        assert_eq!(
+            classify_records(&[jpeg_com("{\"steps\": 20}")]),
+            TargetType::None
+        );
+        assert_eq!(
+            classify_records(&[jpeg_com("made with some image editor")]),
+            TargetType::None
+        );
+    }
+
+    /// 未知の印が付いた COM は無効シグナル（NovelAI JSON でも評価しない）。
+    #[test]
+    fn unknown_jpeg_comment_detail_raises_no_signal() {
+        assert_eq!(
+            classify_records(&[jpeg_com_with_detail(NOVELAI_COM, Some("future-marker"))]),
+            TargetType::None
+        );
+    }
+
+    /// WebUI 側のシグナルと併存しても NovelAI が勝つ（PNG Comment 経路と同じ一貫性）。
+    #[test]
+    fn novelai_json_comment_wins_over_webui_signals() {
+        let webui_strong = RecordView {
+            source: Source::PngXmp,
+            label: Cow::Borrowed("XMP AIPromptInformation"),
+            body: Cow::Borrowed("a cat"),
+            keyword: Some(Cow::Borrowed("AIPromptInformation")),
+            detail: None,
+        };
+        let webui_medium = RecordView {
+            source: Source::PngXmp,
+            label: Cow::Borrowed("XMP Description"),
+            body: Cow::Borrowed("a cat"),
+            keyword: Some(Cow::Borrowed("description")),
+            detail: None,
+        };
+        assert_eq!(
+            classify_records(&[webui_strong, jpeg_com(NOVELAI_COM)]),
+            TargetType::NovelAI
+        );
+        assert_eq!(
+            classify_records(&[
+                webui_medium,
+                jpeg_com_with_detail(NOVELAI_COM, Some(JPEG_COM_A1111_BOTH_MARKERS)),
+            ]),
+            TargetType::NovelAI
+        );
+    }
+
+    /// A1111 形式の COM は従来どおりの判定（マーカーの印で決まる）。
+    #[test]
+    fn a1111_marked_jpeg_comment_keeps_the_existing_behavior() {
+        // 両マーカー → WebUI。
+        assert_eq!(
+            classify_records(&[jpeg_com_with_detail(
+                "a cat\nNegative prompt: blur\nSteps: 20",
+                Some(JPEG_COM_A1111_BOTH_MARKERS)
+            )]),
+            TargetType::WebUI
+        );
+        // 片マーカー → 弱票のみで未仕分け。
+        assert_eq!(
+            classify_records(&[jpeg_com_with_detail(
+                "Steps: 20 photo comment",
+                Some(JPEG_COM_A1111_ONE_MARKER)
+            )]),
+            TargetType::None
+        );
+        // 印が無い COM は本文が A1111 形式でも A1111 経路では評価しない。
+        assert_eq!(
+            classify_records(&[jpeg_com("a cat\nNegative prompt: blur\nSteps: 20")]),
+            TargetType::None
+        );
+    }
 }
