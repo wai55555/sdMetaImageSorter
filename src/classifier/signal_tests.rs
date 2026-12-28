@@ -22,7 +22,7 @@ fn payload(key: &str) -> &'static Payload {
 }
 
 /// 1 レコードを流した sink。
-fn sink_of(carrier_key: &str, payload_key: &str) -> ClassifierSink {
+pub(super) fn sink_of(carrier_key: &str, payload_key: &str) -> ClassifierSink {
     let carrier = carrier(carrier_key);
     let payload = payload(payload_key);
     let record = RecordView {
@@ -42,7 +42,7 @@ fn sink_of(carrier_key: &str, payload_key: &str) -> ClassifierSink {
 }
 
 /// 発火している信号の名前（デバッグ用の観測）。
-fn active_signals(sink: &ClassifierSink) -> Vec<&'static str> {
+pub(super) fn active_signals(sink: &ClassifierSink) -> Vec<&'static str> {
     let mut names = Vec::new();
     let strong: [(&'static str, bool); 7] = [
         ("sui", sink.sui),
