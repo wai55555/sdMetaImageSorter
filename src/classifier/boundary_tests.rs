@@ -283,13 +283,20 @@ fn version_window_boundaries() {
     assert_eq!(fits.len(), TEXT_SCAN_LIMIT);
     let sink = classify_records(&[exif("UserComment", &fits)], false);
     assert_eq!(sink.comfy_strong, true, "{:?}", active_signals(&sink));
-    // 1 バイトずらして改行を窓外へ出すと未終端になるため検出しない。
+    // 総長 +1（改行のみ 1 バイトずらす）と、設定行が窓内で未終端になるため検出しない。
     let mut cut = "x".repeat(TEXT_SCAN_LIMIT - setting.len());
     cut.push('\n');
     cut.push_str(setting);
-    cut.push('\n');
+    assert_eq!(cut.len(), TEXT_SCAN_LIMIT + 1);
     let sink = classify_records(&[exif("UserComment", &cut)], false);
     assert!(!sink.comfy_strong, "{:?}", active_signals(&sink));
+    // 総長がちょうど +0（収まる）なら検出する（比較対象）。
+    let mut fits2 = "x".repeat(TEXT_SCAN_LIMIT - setting.len() - 1);
+    fits2.push('\n');
+    fits2.push_str(setting);
+    assert_eq!(fits2.len(), TEXT_SCAN_LIMIT);
+    let sink = classify_records(&[exif("UserComment", &fits2)], false);
+    assert!(sink.comfy_strong, "{:?}", active_signals(&sink));
 
     // 末尾窓（parameters）: 設定行の後に 64KiB を超える付加行があると取りこぼす。
     let mut tail_lost = setting.to_string();
@@ -299,13 +306,32 @@ fn version_window_boundaries() {
     let sink = classify_records(&[png_text("parameters", &tail_lost)], false);
     assert!(!sink.comfy_strong, "expected WebUI (version outside tail window)");
     assert_eq!(sink.decide(), Some(TargetType::WebUI));
-    // 付加行が窓内なら検出する。
-    let mut tail_ok = setting.to_string();
-    tail_ok.push_str(", Hashes: {}");
-    tail_ok.push('\n');
-    tail_ok.push_str(&"z".repeat(TEXT_SCAN_LIMIT - 2048));
-    let sink = classify_records(&[png_text("parameters", &tail_ok)], false);
-    assert!(sink.comfy_strong && sink.decide() == Some(TargetType::ComfyUI));
+    // 末尾窓の境界: 設定行の先頭が窓の先頭に一致する長さ（ちょうど）なら検出する。
+    let tail_line = format!("{}, Hashes: {{}}", setting);
+    // 設定行（+ 末尾改行なし）がちょうど 64KiB になるよう 'x' を足す。
+    let padded_len = TEXT_SCAN_LIMIT;
+    let mut padded_setting = String::from("Steps: 20, Version: ComfyUI, Hashes: {}");
+    padded_setting.push_str(&"x".repeat(padded_len - padded_setting.len()));
+    let mut tail_exact = "p".repeat(11);
+    tail_exact.push('\n');
+    tail_exact.push_str(&padded_setting);
+    assert_eq!(padded_setting.len(), TEXT_SCAN_LIMIT);
+    let sink = classify_records(&[png_text("parameters", &tail_exact)], false);
+    assert!(sink.comfy_strong, "exact tail boundary: {:?}", active_signals(&sink));
+    // 1 バイト長くすると設定行の先頭が窓の外へ出て、部分行として捨てられ検出しない。
+    let mut tail_plus_one = "p".repeat(11);
+    tail_plus_one.push('\n');
+    tail_plus_one.push_str(&padded_setting);
+    tail_plus_one.push('x');
+    let sink = classify_records(&[png_text("parameters", &tail_plus_one)], false);
+    assert!(!sink.comfy_strong, "tail +1 boundary: {:?}", active_signals(&sink));
+    // 1 バイト短くすると設定行は窓内に収まり検出する（部分行の改行は落とされる）。
+    let mut tail_minus_one = "p".repeat(11);
+    tail_minus_one.push('\n');
+    tail_minus_one.push_str(&padded_setting[..padded_setting.len() - 1]);
+    let sink = classify_records(&[png_text("parameters", &tail_minus_one)], false);
+    assert!(sink.comfy_strong, "tail -1 boundary: {:?}", active_signals(&sink));
+    let _ = tail_line;
 }
 
 /// 巨大な本文でも COM の NovelAI JSON は本文全体で判定する（窓の制限なし）。
@@ -385,7 +411,7 @@ fn control_characters_in_bodies_are_handled() {
 
 // ---- 性質 ----
 
-/// レコードの順序を入れ替えても判定と信号集合は変わらない。
+/// レコードの順序を入れ替えても判定と信号集合は変わらない（相異なる 4 件の全順列）。
 #[test]
 fn record_order_does_not_change_the_result() {
     let records = [
@@ -395,19 +421,48 @@ fn record_order_does_not_change_the_result() {
         png_text("parameters", "a cat\nSteps: 20"),
         png_text("Comment", "{\"sm\": true, \"sm_dyn\": true}"),
     ];
-    // 先頭の 3 件の組み合わせで全順列を試す。
-    for i in 0..records.len() {
-        for j in 0..records.len() {
-            for k in 0..records.len() {
-                let order = [i, j, k];
-                let refs: Vec<&RecordView<'_>> = order.iter().map(|&index| &records[index]).collect();
-                let sink = classify_refs(&refs, false);
-                let baseline = classify_refs(&[&records[i], &records[j], &records[k]], false);
-                assert_eq!(sink.decide(), baseline.decide());
-                assert_eq!(active_signals(&sink), active_signals(&baseline));
+    // 相異なる 4 件（添字 0,1,2,4）を選ぶ。
+    let chosen = [0usize, 1, 2, 4];
+    let baseline_refs: Vec<&RecordView<'_>> = chosen.iter().map(|&i| &records[i]).collect();
+    let baseline = classify_refs(&baseline_refs, false);
+    // 判定が固定され、信号が複数立つ組み合わせであること（無意味な比較にしない）。
+    assert_eq!(baseline.decide(), Some(TargetType::ComfyUI));
+    assert!(active_signals(&baseline).len() >= 3, "{:?}", active_signals(&baseline));
+
+    let mut permutations = 0usize;
+    for a in 0..chosen.len() {
+        for b in 0..chosen.len() {
+            if b == a {
+                continue;
+            }
+            for c in 0..chosen.len() {
+                if c == a || c == b {
+                    continue;
+                }
+                for d in 0..chosen.len() {
+                    if d == a || d == b || d == c {
+                        continue;
+                    }
+                    let order = [chosen[a], chosen[b], chosen[c], chosen[d]];
+                    let refs: Vec<&RecordView<'_>> = order.iter().map(|&i| &records[i]).collect();
+                    let sink = classify_refs(&refs, false);
+                    let order_names: Vec<usize> = order.to_vec();
+                    assert_eq!(
+                        sink.decide(),
+                        baseline.decide(),
+                        "decision changed for order {order_names:?}"
+                    );
+                    assert_eq!(
+                        active_signals(&sink),
+                        active_signals(&baseline),
+                        "signals changed for order {order_names:?}"
+                    );
+                    permutations += 1;
+                }
             }
         }
     }
+    assert_eq!(permutations, 24, "全順列を網羅していない");
 }
 
 /// レコードを足しても信号は減らない（単調性）。

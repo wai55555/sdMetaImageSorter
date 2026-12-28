@@ -45,6 +45,10 @@ pub(super) const CARRIERS: &[Carrier] = &[
     Carrier { key: "png_text/AIPromptInformation", source: Source::PngText, keyword: Some("AIPromptInformation"), detail: None, av: false },
     Carrier { key: "png_text/DigitalSourceType", source: Source::PngText, keyword: Some("DigitalSourceType"), detail: None, av: false },
     Carrier { key: "png_text/description", source: Source::PngText, keyword: Some("description"), detail: None, av: false },
+    // iTXt / zTXt に格納された parameters は、分類器に届く時点で tEXt と同じ
+    // Source::PngText・同じ keyword になる（分類器レベルでは png_text/parameters と同一入力）。
+    // 抽出経路（チャンク種別 → レコード）は sorter バイナリ経由のフィクスチャテスト
+    // （itxt_and_ztxt_parameters_chunks_are_extracted_and_classified）で固定する。
     Carrier { key: "png_itext/parameters", source: Source::PngText, keyword: Some("parameters"), detail: None, av: false },
     Carrier { key: "png_ztxt/parameters", source: Source::PngText, keyword: Some("parameters"), detail: None, av: false },
     Carrier { key: "png_exif/UserComment", source: Source::PngExif, keyword: Some("UserComment"), detail: None, av: false },
@@ -637,11 +641,46 @@ fn carrier_payload_matrix_matches_expected() {
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
-/// 行列が担体・ペイロードの一覧を網羅していること（取りこぼし防止）。
+/// 行列が担体・ペイロードの一覧を網羅していること（取りこぼし・重複の検出）。
 #[test]
-fn matrix_lists_are_complete() {
+fn matrix_lists_are_complete_and_unique() {
     assert_eq!(CARRIERS.len(), 41);
     assert_eq!(PAYLOADS.len(), 10);
+    // 担体キー・ペイロードキーの一意性。
+    let mut carrier_keys: Vec<&str> = CARRIERS.iter().map(|carrier| carrier.key).collect();
+    carrier_keys.sort_unstable();
+    let carrier_unique = carrier_keys.len();
+    carrier_keys.dedup();
+    assert_eq!(carrier_unique, carrier_keys.len(), "duplicate carrier key");
+
+    let mut payload_keys: Vec<&str> = PAYLOADS.iter().map(|payload| payload.key).collect();
+    payload_keys.sort_unstable();
+    let payload_unique = payload_keys.len();
+    payload_keys.dedup();
+    assert_eq!(payload_unique, payload_keys.len(), "duplicate payload key");
+
+    // EXPECTED の行数とキーの一意性。
+    assert_eq!(EXPECTED.len(), CARRIERS.len(), "EXPECTED must have one row per carrier");
+    let mut expected_keys: Vec<&str> = EXPECTED.iter().map(|(key, _)| *key).collect();
+    expected_keys.sort_unstable();
+    let expected_unique = expected_keys.len();
+    expected_keys.dedup();
+    assert_eq!(expected_unique, expected_keys.len(), "duplicate EXPECTED row");
+
+    // 各行のセルキーの一意性と、ペイロードの完全な網羅。
+    for (carrier_key, cells) in EXPECTED {
+        let mut cell_keys: Vec<&str> = cells.iter().map(|(key, _)| *key).collect();
+        cell_keys.sort_unstable();
+        let cell_unique = cell_keys.len();
+        cell_keys.dedup();
+        assert_eq!(cell_unique, cell_keys.len(), "duplicate cell in row {carrier_key}");
+        for payload_key in &payload_keys {
+            assert!(
+                cells.iter().any(|(key, _)| key == payload_key),
+                "missing cell: {carrier_key} x {payload_key}"
+            );
+        }
+    }
     for carrier in CARRIERS {
         assert!(EXPECTED.iter().any(|(key, _)| *key == carrier.key));
     }

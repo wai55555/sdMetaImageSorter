@@ -20,6 +20,8 @@ impl TempDir {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
+        // pid 再利用時の残留を混入させないため、必ず事前に掃除してから作る。
+        let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).unwrap();
         Self { path }
     }

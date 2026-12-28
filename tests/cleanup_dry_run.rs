@@ -8,77 +8,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
-static NEXT: AtomicUsize = AtomicUsize::new(0);
+mod common;
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new() -> Self {
-        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
-            "sd-cleanup-integration-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&path).unwrap();
-        Self { path }
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = !0u32;
-    for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ if crc & 1 == 1 { 0xedb8_8320 } else { 0 };
-        }
-    }
-    !crc
-}
-
-fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
-    let mut chunk = Vec::new();
-    chunk.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    chunk.extend_from_slice(kind);
-    chunk.extend_from_slice(data);
-    chunk.extend_from_slice(&crc32(&chunk[4..]).to_be_bytes());
-    chunk
-}
-
-fn text_chunk(keyword: &str, text: &str) -> Vec<u8> {
-    let mut data = keyword.as_bytes().to_vec();
-    data.push(0);
-    data.extend_from_slice(text.as_bytes());
-    png_chunk(b"tEXt", &data)
-}
-
-fn write_png(directory: &Path, name: &str, metadata: &[Vec<u8>]) {
-    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-    let mut ihdr = Vec::new();
-    ihdr.extend_from_slice(&1u32.to_be_bytes());
-    ihdr.extend_from_slice(&1u32.to_be_bytes());
-    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
-    png.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
-    for chunk in metadata {
-        png.extend_from_slice(chunk);
-    }
-    png.extend_from_slice(&png_chunk(
-        b"IDAT",
-        &[120, 156, 99, 96, 0, 2, 0, 0, 5, 0, 1],
-    ));
-    png.extend_from_slice(&png_chunk(b"IEND", &[]));
-    fs::create_dir_all(directory).unwrap();
-    fs::write(directory.join(name), png).unwrap();
-}
+use common::{
+    crc32, jpeg_with_exif_ifd, jpeg_with_exif_ifd0, text_chunk, write_png, TempDir,
+};
 
 /// N-02: Celsys の Software だけを持つ PNG（今回の実例の負例）。
 fn write_celsys(directory: &Path, name: &str) {
@@ -109,34 +44,6 @@ fn jpeg_with_comment(text: &str) -> Vec<u8> {
     jpeg.extend_from_slice(&[0xff, 0xfe]);
     jpeg.extend_from_slice(&((text.len() + 2) as u16).to_be_bytes());
     jpeg.extend_from_slice(text.as_bytes());
-    jpeg.extend_from_slice(b"\xff\xda");
-    jpeg
-}
-
-/// 1 エントリだけを持つリトルエンディアンの TIFF（EXIF 本体）。
-fn tiff_with_ascii_tag(tag: u16, field_type: u16, value: &[u8]) -> Vec<u8> {
-    let value_offset = 8 + 2 + 12 + 4; // ヘッダ + エントリ数 + エントリ + 次IFD
-    let mut tiff = b"II*\0".to_vec();
-    tiff.extend_from_slice(&8u32.to_le_bytes());
-    tiff.extend_from_slice(&1u16.to_le_bytes());
-    tiff.extend_from_slice(&tag.to_le_bytes());
-    tiff.extend_from_slice(&field_type.to_le_bytes());
-    tiff.extend_from_slice(&(value.len() as u32).to_le_bytes());
-    tiff.extend_from_slice(&(value_offset as u32).to_le_bytes());
-    tiff.extend_from_slice(&0u32.to_le_bytes());
-    tiff.extend_from_slice(value);
-    tiff
-}
-
-/// JPEG の APP1 に EXIF（1 タグ）を格納した最小構成。
-fn jpeg_with_exif_tag(tag: u16, field_type: u16, value: &[u8]) -> Vec<u8> {
-    let tiff = tiff_with_ascii_tag(tag, field_type, value);
-    let mut payload = b"Exif\0\0".to_vec();
-    payload.extend_from_slice(&tiff);
-    let mut jpeg = b"\xff\xd8".to_vec();
-    jpeg.extend_from_slice(&[0xff, 0xe1]);
-    jpeg.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
-    jpeg.extend_from_slice(&payload);
     jpeg.extend_from_slice(b"\xff\xda");
     jpeg
 }
@@ -250,7 +157,7 @@ fn negative_samples_in_a_target_folder_are_returned() {
     fs::create_dir_all(&webui).unwrap();
     fs::write(
         webui.join("steps_desc.jpg"),
-        jpeg_with_exif_tag(0x010e, 2, b"A staircase with Steps: 3\0"),
+        jpeg_with_exif_ifd0(0x010e, 2, b"A staircase with Steps: 3\0"),
     )
     .unwrap();
 
@@ -378,7 +285,7 @@ fn jpeg_and_webp_files_are_judged_like_the_sorter_corpus() {
     // P-02: EXIF UserComment の A1111 本文 → WebUI（正例）。
     fs::write(
         webui.join("exif_a1111.jpg"),
-        jpeg_with_exif_tag(
+        jpeg_with_exif_ifd(
             0x9286,
             7,
             b"ASCII\0\0\0a cat\nNegative prompt: blur\nSteps: 20",
@@ -824,7 +731,7 @@ fn version_comfyui_file_in_webui_img_is_returned_by_cleanup() {
     fs::create_dir_all(&webui).unwrap();
     fs::write(
         webui.join("comfy_sample.jpg"),
-        jpeg_with_exif_tag(
+        jpeg_with_exif_ifd(
             0x9286,
             7,
             format!("ASCII\0\0\0{}", COMFY_A1111_BODY).as_bytes(),

@@ -3,7 +3,7 @@
 //! 判定結果だけでなく、発火した信号（強票／弱票の別・担体・キー）を assert する。
 //! 競合テストは、競合する両方の信号が個別に発火していることを確認してから結果を固定する。
 
-use super::matrix_tests::{classify_cell, Carrier, Payload, CARRIERS, PAYLOADS};
+use super::matrix_tests::{Carrier, Payload, CARRIERS, PAYLOADS};
 use super::*;
 use std::borrow::Cow;
 
@@ -136,6 +136,59 @@ fn representative_cells_flag_the_expected_signal() {
             *expected,
             "{carrier_key} x {payload_key}"
         );
+    }
+}
+
+/// 代表セルでは発火しない弱票 4 種（negprompt / novelai_trailing / novelai_stealth /
+/// comfy_recorded）の信号を個別に固定する。
+#[test]
+fn remaining_weak_signals_are_pinned() {
+    let cases: &[(&str, Source, Option<&str>, &str, &[&str])] = &[
+        // Negative prompt: のみ → 弱票（negprompt）。
+        (
+            "negprompt",
+            Source::JpegExif,
+            Some("UserComment"),
+            "a cat\nNegative prompt: blur",
+            &["weak_webui_negprompt"],
+        ),
+        // Trailing に novelai の語 → weak_novelai_trailing。
+        (
+            "trailing novelai",
+            Source::Trailing,
+            None,
+            "novelai style",
+            &["weak_novelai_trailing"],
+        ),
+        // Stealth に novelai の語（構造化 JSON でない）→ weak_novelai_stealth + 存在票。
+        (
+            "stealth novelai",
+            Source::PngStealth,
+            None,
+            "novelai style, best quality",
+            &["weak_webui_stealth_present", "weak_novelai_stealth"],
+        ),
+        // UserComment に "workflow"（引用符付き）→ weak_comfy_recorded（記録のみ）。
+        (
+            "comfy recorded",
+            Source::JpegExif,
+            Some("UserComment"),
+            "the \"workflow\" is described here",
+            &["weak_comfy_recorded"],
+        ),
+    ];
+    for (name, source, keyword, body, expected) in cases {
+        let record = RecordView {
+            source: *source,
+            label: Cow::Borrowed("test"),
+            body: Cow::Borrowed(body),
+            keyword: keyword.map(Cow::Borrowed),
+            detail: None,
+        };
+        let mut sink = ClassifierSink::default();
+        sink.on_record(&record);
+        assert_eq!(active_signals(&sink), *expected, "{name}");
+        assert_eq!(sink.decide(), None, "{name}");
     }
 }
 
@@ -345,16 +398,4 @@ fn conflict_weak_votes_need_each_other() {
         vec!["weak_webui_steps", "weak_webui_jpeg_com"]
     );
     assert_eq!(combined.decide(), Some(TargetType::WebUI));
-}
-
-/// 行列テストの classify_cell と観測が一致すること（行列の判定は decide の結果）。
-#[test]
-fn matrix_classification_matches_sink_decide() {
-    for carrier in CARRIERS {
-        for payload in PAYLOADS {
-            let sink = sink_of(carrier.key, payload.key);
-            let from_sink = sink.decide().unwrap_or(TargetType::None);
-            assert_eq!(classify_cell(carrier, payload), from_sink, "{} x {}", carrier.key, payload.key);
-        }
-    }
 }
