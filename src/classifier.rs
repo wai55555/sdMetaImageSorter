@@ -1315,6 +1315,12 @@ fn is_json_object(body: &str) -> bool {
 }
 
 #[cfg(test)]
+mod matrix_tests;
+
+#[cfg(test)]
+mod signal_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::borrow::Cow;
