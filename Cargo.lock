@@ -165,8 +165,8 @@ checksum = "48c757948c5ede0e46177b7add2e67155f70e33c07fea8284df6576da70b3719"
 
 [[package]]
 name = "fast_meta"
-version = "3.0.0"
-source = "git+https://github.com/wai55555/checkImageMetadata?tag=v3.0.0#470c16dc5240cc915fc74d9a2a535a1ac4d27b74"
+version = "3.0.2"
+source = "git+https://github.com/wai55555/checkImageMetadata?tag=v3.0.2#ed517d1780060bd38e33b2862bd7764b68526c85"
 dependencies = [
  "crc32fast",
  "flate2",
