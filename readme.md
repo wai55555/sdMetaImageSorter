@@ -65,7 +65,7 @@
 ## 動作の仕組み
 
 本ツールは単一の exe で完結して動作します。画像の解析には
-[fast_meta](https://github.com/wai55555/checkImageMetadata) v3.0.0 をライブラリとして
+[fast_meta](https://github.com/wai55555/checkImageMetadata) v3.0.2 をライブラリとして
 プロセス内で呼び出します。`fast_meta.exe` を別途ダウンロードしたり、同じフォルダに
 置いたりする必要はありません。
 
@@ -117,7 +117,7 @@ Options:
   -i, --invoke-dir-name <NAME>   InvokeAI用フォルダ名 (デフォルト: InvokeAI_img)
       --copy                     ファイルを移動せず、コピーする
   -h, --help                     ヘルプを表示
-  -V, --version                  バージョンを表示 (3.0.0)
+  -V, --version                  バージョンを表示 (3.1.0)
 ```
 
 整理先フォルダ名を変更した場合も、次回実行時の走査からそのフォルダは除外されます。
