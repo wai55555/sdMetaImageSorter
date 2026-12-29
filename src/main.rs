@@ -13,7 +13,7 @@ use sd_meta_tools::transfer::{transfer_no_replace, Transfer};
 const LEGACY_WEBUI_OUTPUT_DIR_NAME: &str = "webui_image";
 
 #[derive(Parser)]
-#[command(name = "sd_meta_sorter", version = "3.0.0")]
+#[command(name = "sd_meta_sorter", version = "3.1.0")]
 struct Args {
     #[arg(required = true)]
     inputs: Vec<String>,

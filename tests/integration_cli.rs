@@ -203,7 +203,7 @@ fn novelai_option_long_name_and_legacy_alias_work() {
 }
 
 #[test]
-fn help_and_version_use_the_unified_option_and_3_0_0() {
+fn help_and_version_use_the_unified_option_and_3_1_0() {
     let help = Command::new(env!("CARGO_BIN_EXE_sd_meta_sorter"))
         .arg("--help")
         .output()
@@ -219,7 +219,7 @@ fn help_and_version_use_the_unified_option_and_3_0_0() {
     assert!(version.status.success());
     assert_eq!(
         String::from_utf8(version.stdout).unwrap().trim(),
-        "sd_meta_sorter 3.0.0"
+        "sd_meta_sorter 3.1.0"
     );
 }
 
