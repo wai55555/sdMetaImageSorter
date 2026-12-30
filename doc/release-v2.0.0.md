@@ -63,5 +63,3 @@ cargo build --release --locked
   Midjourney の NovelAI 誤送防止、Stealth workflow の ComfyUI 是正、XMP のみ画像の
   WebUI 化）のみ
 - 配布サイズ: 旧2 exe合計 1,834,496 bytes → 単一 exe 1,480,192 bytes（約19.3%減）
-
-詳細は `doc/phase0/baseline.md` と `doc/phase4/verification.md` を参照してください。

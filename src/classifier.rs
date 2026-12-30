@@ -1,6 +1,6 @@
 //! 分類段（sorter）のシグナル収集と決定手順。
 //!
-//! 3層分離の原則（監査 §0）に従い、ここでは `fast_meta` が渡すレコードの
+//! 3層分離の原則に従い、ここでは `fast_meta` が渡すレコードの
 //! 「キー＋値のパターン」だけで判定する。表示ラベルや生成元の推定は使わない。
 //! 存在だけのシグナル（Software の有無、XMP の有無）は数えない（REQ-CLS-11／02）。
 
@@ -23,12 +23,12 @@ pub enum TargetType {
 }
 
 /// REQ-CLS-10: Software 本文・XMP CreatorTool の照合に使う AI 生成ツール名。
-/// 監査 §11-1 の列挙がそのまま初期値。非AIツール名（Adobe／Photoshop／Celsys／
+/// 列挙した AI ツール名を初期値とする。非AIツール名（Adobe／Photoshop／Celsys／
 /// ImageReady／GIMP 等）は **入れない**（表に入れないことでシグナル化しない）。
 /// 表への追加は、実サンプルでそのツールが当該フィールドに自名を書くことを確認した場合に限る。
-/// REQ-INV-01: 分類に使っていない担体の棚卸しは `doc/inventory-261127.md` に固定している
+/// REQ-INV-01: 分類に使っていない担体は下記のとおり棚卸し済み
 /// （EXIF Make／Artist／XPComment、IPTC Caption/Abstract、XMP title／description、
-/// PNG Title／Source 等）。これらを将来分類に使う場合は、§2.2 の強さ定義に従って
+/// PNG Title／Source 等）。これらを将来分類に使う場合は、担体ごとの強さの定義に従って
 /// 値検証を設計してから着手すること（存在だけ・汎用値だけで確定させない）。
 pub const AI_TOOL_NAMES: &[&str] = &[
     "Midjourney",

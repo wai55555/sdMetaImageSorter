@@ -53,4 +53,3 @@ v2.0.0 の性能は維持しています。
 cargo build --release --locked
 ```
 
-詳細は `doc/phase5/optimization.md` を参照してください。
