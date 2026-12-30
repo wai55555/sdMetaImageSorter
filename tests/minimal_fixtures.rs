@@ -218,3 +218,69 @@ fn itxt_xmp_packet_is_classified_like_text_chunk() {
     assert!(out.contains("  -> WebUI: 1"), "{out}");
     assert!(dir.path.join("webui_img/itxt_xmp.png").is_file(), "{out}");
 }
+
+// ---- フィクスチャ 6: JPEG COM の JSON（ComfyUI / SwarmUI / 負例） ----
+
+/// 合成フィクスチャ（実物サンプルなし）: COM に ComfyUI の UI 形式 workflow JSON を入れた JPEG。
+fn jpeg_com_comfy_workflow_json() -> Vec<u8> {
+    jpeg_com(r#"{"nodes": [], "links": []}"#)
+}
+
+/// 合成フィクスチャ（実物サンプルなし）: COM に ComfyUI の API 形式 prompt JSON を入れた JPEG。
+fn jpeg_com_comfy_prompt_json() -> Vec<u8> {
+    jpeg_com(r#"{"1": {"class_type": "KSampler", "inputs": {}}}"#)
+}
+
+/// 合成フィクスチャ（実物サンプルなし）: COM に SwarmUI の設定 JSON を入れた JPEG。
+fn jpeg_com_swarmui_json() -> Vec<u8> {
+    jpeg_com(r#"{"sui_image_params": {"prompt": "a cat"}, "sui_extra_data": {}}"#)
+}
+
+/// 合成フィクスチャ（負例）: COM の汎用 JSON（seed/steps のみ）と Draw Things 形式 JSON。
+/// COM にはキーワードが無いため汎用 JSON は仕分けられず、Draw Things 形式は XMP 担体の
+/// 素性を前提にした検証なので COM では判定しない。
+fn jpeg_com_generic_json() -> Vec<u8> {
+    jpeg_com(r#"{"seed": 1, "steps": 20}"#)
+}
+
+fn jpeg_com_draw_things_json() -> Vec<u8> {
+    jpeg_com(r#"{"c":"a cat","uc":"blur","steps":20,"sampler":"euler","seed":1,"size":"512x512"}"#)
+}
+
+/// COM 内の ComfyUI / SwarmUI JSON は仕分けられ、COM の汎用 JSON と Draw Things 形式は残る。
+#[test]
+fn jpeg_comment_json_fixtures_are_classified_end_to_end() {
+    let dir = TempDir::with_tag("com-json");
+    fs::write(dir.path.join("com_workflow.jpg"), jpeg_com_comfy_workflow_json()).unwrap();
+    fs::write(dir.path.join("com_prompt.jpg"), jpeg_com_comfy_prompt_json()).unwrap();
+    fs::write(dir.path.join("com_swarm.jpg"), jpeg_com_swarmui_json()).unwrap();
+    fs::write(dir.path.join("com_generic.jpg"), jpeg_com_generic_json()).unwrap();
+    fs::write(
+        dir.path.join("com_drawthings.jpg"),
+        jpeg_com_draw_things_json(),
+    )
+    .unwrap();
+
+    let output = run(&dir.path);
+    let out = stdout(&output);
+    let err = stderr(&output);
+    assert!(output.status.success(), "{out}{err}");
+    assert!(out.contains("Found 5 files."), "{out}");
+    assert!(out.contains("  -> ComfyUI: 2"), "{out}");
+    assert!(out.contains("  -> SwarmUI: 1"), "{out}");
+    assert!(out.contains("  -> Skipped (no metadata): 2"), "{out}");
+    assert!(out.contains("  -> Errors: 0"), "{out}");
+    for name in [
+        "comfyui_img/com_workflow.jpg",
+        "comfyui_img/com_prompt.jpg",
+        "SwarmUI_img/com_swarm.jpg",
+    ] {
+        assert!(dir.path.join(name).is_file(), "missing {name}: {out}");
+    }
+    for name in ["com_generic.jpg", "com_drawthings.jpg"] {
+        assert!(
+            dir.path.join(name).is_file(),
+            "should stay in place: {name}: {out}"
+        );
+    }
+}

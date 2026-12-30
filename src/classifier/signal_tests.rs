@@ -117,10 +117,22 @@ fn representative_cells_flag_the_expected_signal() {
         ("jpeg_com/no_marker", "novelai_json", &["novelai_strong"]),
         ("jpeg_com/no_marker", "novelai_pack", &[]),
         ("jpeg_com/no_marker", "a1111", &[]),
+        ("jpeg_com/no_marker", "comfy_json", &["comfy_strong"]),
+        ("jpeg_com/no_marker", "swarm_json", &["sui"]),
+        ("jpeg_com/no_marker", "generic_json", &[]),
+        ("jpeg_com/no_marker", "draw_things", &[]),
         ("jpeg_com/both_markers", "a1111", &["webui_medium"]),
         ("jpeg_com/both_markers", "comfy_version", &["comfy_strong"]),
         ("jpeg_com/both_markers", "plain_text", &["webui_medium"]),
+        ("jpeg_com/both_markers", "comfy_json", &["comfy_strong"]),
+        ("jpeg_com/both_markers", "swarm_json", &["sui"]),
+        ("jpeg_com/both_markers", "generic_json", &["webui_medium"]),
+        ("jpeg_com/both_markers", "draw_things", &["webui_medium"]),
         ("jpeg_com/one_marker", "a1111", &["weak_webui_jpeg_com"]),
+        ("jpeg_com/one_marker", "comfy_json", &["comfy_strong"]),
+        ("jpeg_com/one_marker", "swarm_json", &["sui"]),
+        ("jpeg_com/one_marker", "generic_json", &["weak_webui_jpeg_com"]),
+        ("jpeg_com/one_marker", "draw_things", &["weak_webui_jpeg_com"]),
         ("av_mp4meta/prompt", "comfy_json", &["comfy_strong"]),
         ("av_mp4meta/parameters", "a1111", &["webui_strong"]),
         ("av_matroska/comment", "a1111", &["webui_medium"]),
@@ -398,4 +410,55 @@ fn conflict_weak_votes_need_each_other() {
         vec!["weak_webui_steps", "weak_webui_jpeg_com"]
     );
     assert_eq!(combined.decide(), Some(TargetType::WebUI));
+}
+
+/// 競合: COM の SwarmUI JSON（sui）と NovelAI JSON（novelai_strong）。
+/// 両方が個別に発火していることを確認してから、SwarmUI 優先を固定する。
+#[test]
+fn conflict_jpeg_comment_swarm_json_and_novelai_json() {
+    let swarm = sink_of("jpeg_com/no_marker", "swarm_json");
+    assert_eq!(active_signals(&swarm), vec!["sui"]);
+    let novelai = sink_of("jpeg_com/no_marker", "novelai_json");
+    assert_eq!(active_signals(&novelai), vec!["novelai_strong"]);
+    let mut sink = ClassifierSink::default();
+    for payload_key in ["swarm_json", "novelai_json"] {
+        sink.on_record(&RecordView {
+            source: Source::JpegComment,
+            label: Cow::Borrowed("test"),
+            body: Cow::Borrowed(payload(payload_key).body),
+            keyword: None,
+            detail: None,
+        });
+    }
+    assert_eq!(active_signals(&sink), vec!["sui", "novelai_strong"]);
+    assert_eq!(sink.decide(), Some(TargetType::SwarmUI));
+}
+
+/// 競合: COM の ComfyUI JSON（comfy_strong）と WebUI 強。
+/// 両方が個別に発火していることを確認してから、ComfyUI を固定する。
+#[test]
+fn conflict_jpeg_comment_comfy_json_and_webui_strong() {
+    let comfy = sink_of("jpeg_com/no_marker", "comfy_json");
+    assert_eq!(active_signals(&comfy), vec!["comfy_strong"]);
+    let webui = sink_of("png_text/AIPromptInformation", "plain_text");
+    assert_eq!(active_signals(&webui), vec!["webui_strong"]);
+    let mut sink = ClassifierSink::default();
+    for (source, keyword, body) in [
+        (Source::JpegComment, None, payload("comfy_json").body),
+        (
+            Source::PngText,
+            Some("AIPromptInformation"),
+            payload("plain_text").body,
+        ),
+    ] {
+        sink.on_record(&RecordView {
+            source,
+            label: Cow::Borrowed("test"),
+            body: Cow::Borrowed(body),
+            keyword: keyword.map(Cow::Borrowed),
+            detail: None,
+        });
+    }
+    assert_eq!(active_signals(&sink), vec!["comfy_strong", "webui_strong"]);
+    assert_eq!(sink.decide(), Some(TargetType::ComfyUI));
 }
