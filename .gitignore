@@ -1,21 +1,32 @@
-__pycache__/
-*.pyc
-venv/
-.venv/
-.vscode
-.idea/
-.kiro
-*.env
-dist/
-build/
-target/
-debug_log.txt
-*コピー*
-.git
-GEMINI.md
-AGENT.md
-rules
-config.ini
-# ローカルの仕様書・作業記録を置く場所。既に追跡しているファイルは管理対象のままで、
-# この指定は新しく増えたファイルにだけ効く。
-doc/
+# ホワイトリスト方式: 既定はすべて無視し、公開するファイルだけを許可する。
+# 新規ファイルは自動では追跡対象にならない。追加時はここに許可を明示する。
+*
+!*/
+
+# ルート直下の公開ファイル
+!/.gitignore
+!/Cargo.toml
+!/Cargo.lock
+!/readme.md
+
+# ソース・テスト
+!/src/
+!/tests/
+
+# 仕様文書
+!/docs/
+
+# 公開文書: リリースノートと合成コーパスのテスト資産のみ
+!/doc/
+/doc/*
+!/doc/release-*.md
+!/doc/phase0/
+/doc/phase0/*
+!/doc/phase0/generate_corpus.py
+!/doc/phase0/corpus/
+
+# 許可したディレクトリ配下は再帰的に許可する
+!/src/**
+!/tests/**
+!/docs/**
+!/doc/phase0/corpus/**
