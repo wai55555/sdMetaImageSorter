@@ -51,7 +51,7 @@ pub fn is_supported_media_path(path: &Path) -> bool {
 }
 
 /// 実形式から種別を決める。AVIF は fast_meta v3 が Mp4 として返すため、
-/// 拡張子 .avif かつ Mp4 のときだけ画像として扱う（ユーザー決定）。
+/// 拡張子 .avif かつ Mp4 のときだけ画像として扱う。
 pub fn kind_of_format(format: Format, path: &Path) -> MediaKind {
     if format == Format::Mp4 && is_avif_path(path) {
         return MediaKind::Image;
