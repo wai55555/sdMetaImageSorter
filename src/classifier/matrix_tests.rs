@@ -32,6 +32,8 @@ pub(super) const PAYLOADS: &[Payload] = &[
     Payload { key: "generic_json", body: r#"{"seed": 1, "steps": 20}"# },
     Payload { key: "non_ai_software", body: "Adobe Photoshop 25.0" },
     Payload { key: "plain_text", body: "a simple caption" },
+    Payload { key: "swarm_json", body: r#"{"sui_image_params": {"prompt": "a cat"}, "sui_extra_data": {}}"# },
+    Payload { key: "invokeai_json", body: r#"{"prompt": "a cat", "negative_prompt": "blur", "cfg_scale": 7.5, "scheduler": "euler"}"# },
 ];
 
 /// 担体（source × keyword × detail × AV 有効化）。
@@ -66,6 +68,10 @@ pub(super) const CARRIERS: &[Carrier] = &[
     Carrier { key: "jpeg_exif/Model", source: Source::JpegExif, keyword: Some("Model"), detail: None, av: false },
     Carrier { key: "jpeg_exif/Software", source: Source::JpegExif, keyword: Some("Software"), detail: None, av: false },
     Carrier { key: "jpeg_xmp/CreatorTool", source: Source::JpegXmp, keyword: Some("CreatorTool"), detail: None, av: false },
+    // JPEG COM はキーワードを持たないため、本文だけで判定できる JSON 形式（NovelAI 設定 JSON・
+    // ComfyUI 構造 JSON・SwarmUI 設定 JSON）だけを判定する。キーワード前提の形式
+    // （InvokeAI / Dream / Easy Diffusion）と、XMP 担体の素性を前提とする Draw Things 形式の
+    // JSON は COM では未対応（下の表では None、または既存の印判定のみ）として明示している。
     Carrier { key: "jpeg_com/no_marker", source: Source::JpegComment, keyword: None, detail: None, av: false },
     Carrier { key: "jpeg_com/both_markers", source: Source::JpegComment, keyword: None, detail: Some(JPEG_COM_A1111_BOTH_MARKERS), av: false },
     Carrier { key: "jpeg_com/one_marker", source: Source::JpegComment, keyword: None, detail: Some(JPEG_COM_A1111_ONE_MARKER), av: false },
@@ -116,6 +122,8 @@ const EXPECTED: &[(&str, ExpectedCells)] = &[
         ("generic_json", TargetType::WebUI),
         ("non_ai_software", TargetType::WebUI),
         ("plain_text", TargetType::WebUI),
+        ("swarm_json", TargetType::SwarmUI),
+        ("invokeai_json", TargetType::WebUI),
     ]),
     ("png_text/Comment", &[
         ("novelai_json", TargetType::NovelAI),
@@ -128,6 +136,8 @@ const EXPECTED: &[(&str, ExpectedCells)] = &[
         ("generic_json", TargetType::NovelAI),
         ("non_ai_software", TargetType::None),
         ("plain_text", TargetType::None),
+        ("swarm_json", TargetType::None),
+        ("invokeai_json", TargetType::None),
     ]),
     ("png_text/Software", &[
         ("novelai_json", TargetType::None),
@@ -140,6 +150,8 @@ const EXPECTED: &[(&str, ExpectedCells)] = &[
         ("generic_json", TargetType::None),
         ("non_ai_software", TargetType::None),
         ("plain_text", TargetType::None),
+        ("swarm_json", TargetType::None),
+        ("invokeai_json", TargetType::None),
     ]),
     ("png_text/workflow", &[
         ("novelai_json", TargetType::ComfyUI),
@@ -152,6 +164,8 @@ const EXPECTED: &[(&str, ExpectedCells)] = &[
         ("generic_json", TargetType::ComfyUI),
         ("non_ai_software", TargetType::ComfyUI),
         ("plain_text", TargetType::ComfyUI),
+        ("swarm_json", TargetType::ComfyUI),
+        ("invokeai_json", TargetType::ComfyUI),
     ]),
     ("png_text/prompt", &[
         ("novelai_json", TargetType::ComfyUI),
@@ -164,6 +178,8 @@ const EXPECTED: &[(&str, ExpectedCells)] = &[
         ("generic_json", TargetType::ComfyUI),
         ("non_ai_software", TargetType::None),
         ("plain_text", TargetType::None),
+        ("swarm_json", TargetType::ComfyUI),
+        ("invokeai_json", TargetType::ComfyUI),
     ]),
     ("png_text/UserComment", &[
         ("novelai_json", TargetType::None),
@@ -176,6 +192,8 @@ const EXPECTED: &[(&str, ExpectedCells)] = &[
         ("generic_json", TargetType::None),
         ("non_ai_software", TargetType::None),
         ("plain_text", TargetType::None),
+        ("swarm_json", TargetType::None),
+        ("invokeai_json", TargetType::None),
     ]),
     ("png_text/AIPromptInformation", &[
         ("novelai_json", TargetType::WebUI),
@@ -188,6 +206,8 @@ const EXPECTED: &[(&str, ExpectedCells)] = &[
         ("generic_json", TargetType::WebUI),
         ("non_ai_software", TargetType::WebUI),
         ("plain_text", TargetType::WebUI),
+        ("swarm_json", TargetType::WebUI),
+        ("invokeai_json", TargetType::WebUI),
     ]),
     ("png_text/DigitalSourceType", &[
         ("novelai_json", TargetType::None),
@@ -200,6 +220,8 @@ const EXPECTED: &[(&str, ExpectedCells)] = &[
         ("generic_json", TargetType::None),
         ("non_ai_software", TargetType::None),
         ("plain_text", TargetType::None),
+        ("swarm_json", TargetType::None),
+        ("invokeai_json", TargetType::None),
     ]),
     ("png_text/description", &[
         ("novelai_json", TargetType::None),
@@ -212,6 +234,8 @@ const EXPECTED: &[(&str, ExpectedCells)] = &[
         ("generic_json", TargetType::None),
         ("non_ai_software", TargetType::None),
         ("plain_text", TargetType::None),
+        ("swarm_json", TargetType::None),
+        ("invokeai_json", TargetType::None),
     ]),
     ("png_itext/parameters", &[
         ("novelai_json", TargetType::WebUI),
@@ -224,6 +248,8 @@ const EXPECTED: &[(&str, ExpectedCells)] = &[
         ("generic_json", TargetType::WebUI),
         ("non_ai_software", TargetType::WebUI),
         ("plain_text", TargetType::WebUI),
+        ("swarm_json", TargetType::SwarmUI),
+        ("invokeai_json", TargetType::WebUI),
     ]),
     ("png_ztxt/parameters", &[
         ("novelai_json", TargetType::WebUI),
@@ -236,6 +262,8 @@ const EXPECTED: &[(&str, ExpectedCells)] = &[
         ("generic_json", TargetType::WebUI),
         ("non_ai_software", TargetType::WebUI),
         ("plain_text", TargetType::WebUI),
+        ("swarm_json", TargetType::SwarmUI),
+        ("invokeai_json", TargetType::WebUI),
     ]),
     ("png_exif/UserComment", &[
         ("novelai_json", TargetType::None),
@@ -248,6 +276,8 @@ const EXPECTED: &[(&str, ExpectedCells)] = &[
         ("generic_json", TargetType::None),
         ("non_ai_software", TargetType::None),
         ("plain_text", TargetType::None),
+        ("swarm_json", TargetType::None),
+        ("invokeai_json", TargetType::None),
     ]),
     ("png_exif/ImageDescription", &[
         ("novelai_json", TargetType::None),
@@ -260,6 +290,8 @@ const EXPECTED: &[(&str, ExpectedCells)] = &[
         ("generic_json", TargetType::None),
         ("non_ai_software", TargetType::None),
         ("plain_text", TargetType::None),
+        ("swarm_json", TargetType::None),
+        ("invokeai_json", TargetType::None),
     ]),
     ("png_exif/Make", &[
         ("novelai_json", TargetType::None),
@@ -272,6 +304,8 @@ const EXPECTED: &[(&str, ExpectedCells)] = &[
         ("generic_json", TargetType::None),
         ("non_ai_software", TargetType::None),
         ("plain_text", TargetType::None),
+        ("swarm_json", TargetType::None),
+        ("invokeai_json", TargetType::None),
     ]),
     ("png_exif/Software", &[
         ("novelai_json", TargetType::None),
@@ -284,6 +318,8 @@ const EXPECTED: &[(&str, ExpectedCells)] = &[
         ("generic_json", TargetType::None),
         ("non_ai_software", TargetType::None),
         ("plain_text", TargetType::None),
+        ("swarm_json", TargetType::None),
+        ("invokeai_json", TargetType::None),
     ]),
     ("png_xmp/CreatorTool", &[
         ("novelai_json", TargetType::None),
@@ -296,6 +332,8 @@ const EXPECTED: &[(&str, ExpectedCells)] = &[
         ("generic_json", TargetType::None),
         ("non_ai_software", TargetType::None),
         ("plain_text", TargetType::None),
+        ("swarm_json", TargetType::None),
+        ("invokeai_json", TargetType::None),
     ]),
     ("png_xmp/UserComment", &[
         ("novelai_json", TargetType::None),
@@ -308,6 +346,8 @@ const EXPECTED: &[(&str, ExpectedCells)] = &[
         ("generic_json", TargetType::None),
         ("non_ai_software", TargetType::None),
         ("plain_text", TargetType::None),
+        ("swarm_json", TargetType::None),
+        ("invokeai_json", TargetType::None),
     ]),
     ("png_stealth", &[
         ("novelai_json", TargetType::NovelAI),
@@ -320,6 +360,8 @@ const EXPECTED: &[(&str, ExpectedCells)] = &[
         ("generic_json", TargetType::NovelAI),
         ("non_ai_software", TargetType::None),
         ("plain_text", TargetType::None),
+        ("swarm_json", TargetType::None),
+        ("invokeai_json", TargetType::None),
     ]),
     ("png_trailing", &[
         ("novelai_json", TargetType::None),
@@ -332,6 +374,8 @@ const EXPECTED: &[(&str, ExpectedCells)] = &[
         ("generic_json", TargetType::None),
         ("non_ai_software", TargetType::None),
         ("plain_text", TargetType::None),
+        ("swarm_json", TargetType::None),
+        ("invokeai_json", TargetType::None),
     ]),
     ("png_unproven", &[
         ("novelai_json", TargetType::None),
@@ -344,6 +388,8 @@ const EXPECTED: &[(&str, ExpectedCells)] = &[
         ("generic_json", TargetType::None),
         ("non_ai_software", TargetType::None),
         ("plain_text", TargetType::None),
+        ("swarm_json", TargetType::None),
+        ("invokeai_json", TargetType::None),
     ]),
     ("jpeg_exif/UserComment", &[
         ("novelai_json", TargetType::None),
@@ -356,6 +402,8 @@ const EXPECTED: &[(&str, ExpectedCells)] = &[
         ("generic_json", TargetType::None),
         ("non_ai_software", TargetType::None),
         ("plain_text", TargetType::None),
+        ("swarm_json", TargetType::None),
+        ("invokeai_json", TargetType::None),
     ]),
     ("jpeg_exif/ImageDescription", &[
         ("novelai_json", TargetType::None),
@@ -368,6 +416,8 @@ const EXPECTED: &[(&str, ExpectedCells)] = &[
         ("generic_json", TargetType::None),
         ("non_ai_software", TargetType::None),
         ("plain_text", TargetType::None),
+        ("swarm_json", TargetType::None),
+        ("invokeai_json", TargetType::None),
     ]),
     ("jpeg_exif/Make", &[
         ("novelai_json", TargetType::None),
@@ -380,6 +430,8 @@ const EXPECTED: &[(&str, ExpectedCells)] = &[
         ("generic_json", TargetType::None),
         ("non_ai_software", TargetType::None),
         ("plain_text", TargetType::None),
+        ("swarm_json", TargetType::None),
+        ("invokeai_json", TargetType::None),
     ]),
     ("jpeg_exif/Model", &[
         ("novelai_json", TargetType::None),
@@ -392,6 +444,8 @@ const EXPECTED: &[(&str, ExpectedCells)] = &[
         ("generic_json", TargetType::None),
         ("non_ai_software", TargetType::None),
         ("plain_text", TargetType::None),
+        ("swarm_json", TargetType::SwarmUI),
+        ("invokeai_json", TargetType::None),
     ]),
     ("jpeg_exif/Software", &[
         ("novelai_json", TargetType::None),
@@ -404,6 +458,8 @@ const EXPECTED: &[(&str, ExpectedCells)] = &[
         ("generic_json", TargetType::None),
         ("non_ai_software", TargetType::None),
         ("plain_text", TargetType::None),
+        ("swarm_json", TargetType::None),
+        ("invokeai_json", TargetType::None),
     ]),
     ("jpeg_xmp/CreatorTool", &[
         ("novelai_json", TargetType::None),
@@ -416,42 +472,50 @@ const EXPECTED: &[(&str, ExpectedCells)] = &[
         ("generic_json", TargetType::None),
         ("non_ai_software", TargetType::None),
         ("plain_text", TargetType::None),
+        ("swarm_json", TargetType::None),
+        ("invokeai_json", TargetType::None),
     ]),
     ("jpeg_com/no_marker", &[
         ("novelai_json", TargetType::NovelAI),
         ("novelai_pack", TargetType::None),
         ("a1111", TargetType::None),
         ("comfy_version", TargetType::None),
-        ("comfy_json", TargetType::None),
+        ("comfy_json", TargetType::ComfyUI),
         ("draw_things", TargetType::None),
         ("midjourney", TargetType::None),
         ("generic_json", TargetType::None),
         ("non_ai_software", TargetType::None),
         ("plain_text", TargetType::None),
+        ("swarm_json", TargetType::SwarmUI),
+        ("invokeai_json", TargetType::None),
     ]),
     ("jpeg_com/both_markers", &[
         ("novelai_json", TargetType::NovelAI),
         ("novelai_pack", TargetType::WebUI),
         ("a1111", TargetType::WebUI),
         ("comfy_version", TargetType::ComfyUI),
-        ("comfy_json", TargetType::WebUI),
+        ("comfy_json", TargetType::ComfyUI),
         ("draw_things", TargetType::WebUI),
         ("midjourney", TargetType::WebUI),
         ("generic_json", TargetType::WebUI),
         ("non_ai_software", TargetType::WebUI),
         ("plain_text", TargetType::WebUI),
+        ("swarm_json", TargetType::SwarmUI),
+        ("invokeai_json", TargetType::WebUI),
     ]),
     ("jpeg_com/one_marker", &[
         ("novelai_json", TargetType::NovelAI),
         ("novelai_pack", TargetType::None),
         ("a1111", TargetType::None),
         ("comfy_version", TargetType::None),
-        ("comfy_json", TargetType::None),
+        ("comfy_json", TargetType::ComfyUI),
         ("draw_things", TargetType::None),
         ("midjourney", TargetType::None),
         ("generic_json", TargetType::None),
         ("non_ai_software", TargetType::None),
         ("plain_text", TargetType::None),
+        ("swarm_json", TargetType::SwarmUI),
+        ("invokeai_json", TargetType::None),
     ]),
     ("webp_exif/UserComment", &[
         ("novelai_json", TargetType::None),
@@ -464,6 +528,8 @@ const EXPECTED: &[(&str, ExpectedCells)] = &[
         ("generic_json", TargetType::None),
         ("non_ai_software", TargetType::None),
         ("plain_text", TargetType::None),
+        ("swarm_json", TargetType::None),
+        ("invokeai_json", TargetType::None),
     ]),
     ("webp_xmp/CreatorTool", &[
         ("novelai_json", TargetType::None),
@@ -476,6 +542,8 @@ const EXPECTED: &[(&str, ExpectedCells)] = &[
         ("generic_json", TargetType::None),
         ("non_ai_software", TargetType::None),
         ("plain_text", TargetType::None),
+        ("swarm_json", TargetType::None),
+        ("invokeai_json", TargetType::None),
     ]),
     ("av_mp4meta/prompt", &[
         ("novelai_json", TargetType::ComfyUI),
@@ -488,6 +556,8 @@ const EXPECTED: &[(&str, ExpectedCells)] = &[
         ("generic_json", TargetType::ComfyUI),
         ("non_ai_software", TargetType::None),
         ("plain_text", TargetType::None),
+        ("swarm_json", TargetType::ComfyUI),
+        ("invokeai_json", TargetType::ComfyUI),
     ]),
     ("av_mp4meta/parameters", &[
         ("novelai_json", TargetType::WebUI),
@@ -500,6 +570,8 @@ const EXPECTED: &[(&str, ExpectedCells)] = &[
         ("generic_json", TargetType::WebUI),
         ("non_ai_software", TargetType::WebUI),
         ("plain_text", TargetType::WebUI),
+        ("swarm_json", TargetType::SwarmUI),
+        ("invokeai_json", TargetType::WebUI),
     ]),
     ("av_mp4xmp/UserComment", &[
         ("novelai_json", TargetType::None),
@@ -512,6 +584,8 @@ const EXPECTED: &[(&str, ExpectedCells)] = &[
         ("generic_json", TargetType::None),
         ("non_ai_software", TargetType::None),
         ("plain_text", TargetType::None),
+        ("swarm_json", TargetType::None),
+        ("invokeai_json", TargetType::None),
     ]),
     ("av_matroska/comment", &[
         ("novelai_json", TargetType::None),
@@ -524,6 +598,8 @@ const EXPECTED: &[(&str, ExpectedCells)] = &[
         ("generic_json", TargetType::None),
         ("non_ai_software", TargetType::None),
         ("plain_text", TargetType::None),
+        ("swarm_json", TargetType::None),
+        ("invokeai_json", TargetType::None),
     ]),
     ("av_flac/parameters", &[
         ("novelai_json", TargetType::WebUI),
@@ -536,6 +612,8 @@ const EXPECTED: &[(&str, ExpectedCells)] = &[
         ("generic_json", TargetType::WebUI),
         ("non_ai_software", TargetType::WebUI),
         ("plain_text", TargetType::WebUI),
+        ("swarm_json", TargetType::SwarmUI),
+        ("invokeai_json", TargetType::WebUI),
     ]),
     ("av_flac/software", &[
         ("novelai_json", TargetType::None),
@@ -548,6 +626,8 @@ const EXPECTED: &[(&str, ExpectedCells)] = &[
         ("generic_json", TargetType::None),
         ("non_ai_software", TargetType::None),
         ("plain_text", TargetType::None),
+        ("swarm_json", TargetType::None),
+        ("invokeai_json", TargetType::None),
     ]),
     ("av_id3/parameters", &[
         ("novelai_json", TargetType::WebUI),
@@ -560,6 +640,8 @@ const EXPECTED: &[(&str, ExpectedCells)] = &[
         ("generic_json", TargetType::WebUI),
         ("non_ai_software", TargetType::WebUI),
         ("plain_text", TargetType::WebUI),
+        ("swarm_json", TargetType::SwarmUI),
+        ("invokeai_json", TargetType::WebUI),
     ]),
     ("av_riff/ICMT", &[
         ("novelai_json", TargetType::None),
@@ -572,6 +654,8 @@ const EXPECTED: &[(&str, ExpectedCells)] = &[
         ("generic_json", TargetType::None),
         ("non_ai_software", TargetType::None),
         ("plain_text", TargetType::None),
+        ("swarm_json", TargetType::None),
+        ("invokeai_json", TargetType::None),
     ]),
     ("av_gif/comment", &[
         ("novelai_json", TargetType::None),
@@ -584,6 +668,8 @@ const EXPECTED: &[(&str, ExpectedCells)] = &[
         ("generic_json", TargetType::None),
         ("non_ai_software", TargetType::None),
         ("plain_text", TargetType::None),
+        ("swarm_json", TargetType::None),
+        ("invokeai_json", TargetType::None),
     ]),
     ("av_gifxmp/CreatorTool", &[
         ("novelai_json", TargetType::None),
@@ -596,6 +682,8 @@ const EXPECTED: &[(&str, ExpectedCells)] = &[
         ("generic_json", TargetType::None),
         ("non_ai_software", TargetType::None),
         ("plain_text", TargetType::None),
+        ("swarm_json", TargetType::None),
+        ("invokeai_json", TargetType::None),
     ]),
 ];
 
@@ -645,7 +733,7 @@ fn carrier_payload_matrix_matches_expected() {
 #[test]
 fn matrix_lists_are_complete_and_unique() {
     assert_eq!(CARRIERS.len(), 41);
-    assert_eq!(PAYLOADS.len(), 10);
+    assert_eq!(PAYLOADS.len(), 12);
     // 担体キー・ペイロードキーの一意性。
     let mut carrier_keys: Vec<&str> = CARRIERS.iter().map(|carrier| carrier.key).collect();
     carrier_keys.sort_unstable();
@@ -685,3 +773,5 @@ fn matrix_lists_are_complete_and_unique() {
         assert!(EXPECTED.iter().any(|(key, _)| *key == carrier.key));
     }
 }
+
+

@@ -127,3 +127,19 @@ fn generic_json_com_is_returned_as_none() {
     assert!(out.contains("戻し予定: generic.jpg（None）"), "{out}");
     assert!(out.contains("戻し（None） 1 + 戻し（誤配置） 0"), "{out}");
 }
+
+/// JPEG COM の ComfyUI / SwarmUI JSON も共有分類器経由で verdict に伝播する。
+#[test]
+fn jpeg_comment_comfy_and_swarm_json_verdicts() {
+    let comfy = jpeg_com(r#"{"nodes": [], "links": []}"#);
+    let kept = verdict("comfyui_img", "comfy.jpg", &comfy);
+    assert!(kept.contains("残留（正しい仕分け） 1"), "{kept}");
+    let returned = verdict("webui_img", "comfy.jpg", &comfy);
+    assert!(returned.contains("戻し予定: comfy.jpg（誤配置）"), "{returned}");
+
+    let swarm = jpeg_com(r#"{"sui_image_params": {"prompt": "a cat"}, "sui_extra_data": {}}"#);
+    let kept = verdict("SwarmUI_img", "swarm.jpg", &swarm);
+    assert!(kept.contains("残留（正しい仕分け） 1"), "{kept}");
+    let returned = verdict("comfyui_img", "swarm.jpg", &swarm);
+    assert!(returned.contains("戻し予定: swarm.jpg（誤配置）"), "{returned}");
+}

@@ -158,6 +158,20 @@ fn is_novelai_json_in_comment(body: &str) -> bool {
             .any(|key| map.contains_key(*key))
 }
 
+/// JPEG COM の SwarmUI 設定 JSON 判定。
+///
+/// COM はキーワードを持たないため、本文が JSON オブジェクトで `sui_image_params` /
+/// `sui_extra_data` をキーに持ち、その値がオブジェクトであることを要求する
+/// （既存担体の `sui_image_params` キーワードや本文中の `"sui_image_params"` と同等以上）。
+fn is_swarmui_json(body: &str) -> bool {
+    let Some(Value::Object(map)) = parse_json(body) else {
+        return false;
+    };
+    ["sui_image_params", "sui_extra_data"]
+        .iter()
+        .any(|key| map.get(*key).is_some_and(Value::is_object))
+}
+
 /// REQ-CLS-05／U-8: Stealth 本文が ComfyUI の構造（workflow JSON／API 形式 prompt）か。
 fn is_comfy_structure_json(body: &str) -> bool {
     let Some(Value::Object(map)) = parse_json(body) else {
@@ -296,6 +310,30 @@ impl ClassifierSink {
             (true, false) => self.weak_webui_negprompt = true,
             (false, false) => {}
         }
+    }
+
+    /// JPEG COM の既知の印で、本文が JSON 形式（NovelAI 設定 JSON・ComfyUI 構造 JSON・
+    /// SwarmUI 設定 JSON）なら対応する強シグナルをすべて立て、1 つでも立ったら true を返す。
+    ///
+    /// 単一本文が複数の形式を兼ねる場合も、別レコードで各形式が立つ場合と同じく
+    /// `decide()` の優先順位（SwarmUI > ComfyUI > NovelAI）で決まるよう、排他にしない。
+    /// COM は任意のツールが書く汎用欄なので、担体のキーワードに頼らず本文だけで
+    /// 判定できる形式に限る。汎用 JSON は各形式の構造検証を通らない。
+    fn observe_comment_json(&mut self, body: &str) -> bool {
+        let mut hit = false;
+        if is_novelai_json_in_comment(body) {
+            self.novelai_strong = true;
+            hit = true;
+        }
+        if is_comfy_prefixed_json(body) {
+            self.comfy_strong = true;
+            hit = true;
+        }
+        if is_swarmui_json(body) {
+            self.sui = true;
+            hit = true;
+        }
+        hit
     }
 
     fn observe_ai_tool(&mut self, body: &str) {
@@ -450,28 +488,25 @@ impl RecordSink for ClassifierSink {
             // REQ-CLS-04: 表示ラベル（label）ではなく、fast_meta が渡す構造化された印で判定する。
             // 既知の印は「両マーカー」「片マーカー」「印なし」の 3 つだけとし、未知の印は
             // 無効（何も立てない。将来 fast_meta が COM に別の印を追加しても素通りさせない）。
-            // 既知の印の範囲では、印の有無によらず NovelAI 設定 JSON（固有キー付き）を
-            // 先に評価する。A1111 形式本文は JSON ではないため既存の印の判定と競合しない。
+            // 既知の印の範囲では、印の有無によらず本文の JSON 形式（NovelAI 設定 JSON・
+            // ComfyUI 構造 JSON・SwarmUI 設定 JSON）を先に評価する。A1111 形式本文は
+            // JSON ではないため既存の印の判定と競合しない。
             // REQ-VER-05: 両マーカーの印がある場合に限り、本文の設定行で Version 欄を確認する。
             match record.detail.as_deref() {
                 None => {
-                    if is_novelai_json_in_comment(body) {
-                        self.novelai_strong = true;
-                    }
+                    self.observe_comment_json(body);
                 }
                 Some(JPEG_COM_A1111_BOTH_MARKERS) => {
-                    if is_novelai_json_in_comment(body) {
-                        self.novelai_strong = true;
-                    } else if declares_comfyui_version(body, VersionWindow::Whole) {
-                        self.comfy_strong = true;
-                    } else {
-                        self.webui_medium = true;
+                    if !self.observe_comment_json(body) {
+                        if declares_comfyui_version(body, VersionWindow::Whole) {
+                            self.comfy_strong = true;
+                        } else {
+                            self.webui_medium = true;
+                        }
                     }
                 }
                 Some(JPEG_COM_A1111_ONE_MARKER) => {
-                    if is_novelai_json_in_comment(body) {
-                        self.novelai_strong = true;
-                    } else {
+                    if !self.observe_comment_json(body) {
                         self.weak_webui_jpeg_com = true;
                     }
                 }
@@ -1145,8 +1180,14 @@ fn is_trained_algorithmic_media(body: &str) -> bool {
 
 /// REQ-EXIF-01: `workflow:` / `prompt:` 接頭辞（または接頭辞なし）の JSON が
 /// ComfyUI 構造検証を通るか。
+///
+/// REQ-CLS-09 (b): `parse_json` と同じく、先頭の UTF-8 BOM を 1 個だけ無視する
+/// （NovelAI / SwarmUI JSON は `parse_json` 経由で BOM 付きでも成立するため、
+/// ComfyUI だけが BOM の位置で落ちないようにする）。
 fn is_comfy_prefixed_json(body: &str) -> bool {
     let trimmed = body.trim_start();
+    let trimmed = trimmed.strip_prefix('\u{feff}').unwrap_or(trimmed);
+    let trimmed = trimmed.trim_start();
     let candidate = if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "workflow:") {
         rest.trim_start()
     } else if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "prompt:") {
@@ -2689,7 +2730,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod jpeg_com_novelai_tests {
+mod jpeg_com_json_tests {
     use super::*;
     use std::borrow::Cow;
 
@@ -2814,6 +2855,195 @@ mod jpeg_com_novelai_tests {
                 classify_records(&[jpeg_com(&body)]),
                 TargetType::NovelAI,
                 "{key}"
+            );
+        }
+    }
+
+    /// COM 内の ComfyUI 構造 JSON（workflow JSON と API 形式 prompt JSON）は ComfyUI と判定する。
+    /// 接頭辞（workflow: / prompt:）付きも EXIF 担体と同じ受理形。印の有無によらず JSON が優先する。
+    #[test]
+    fn comfy_json_in_jpeg_comment_is_comfyui() {
+        let bodies = [
+            // UI 形式の workflow JSON。
+            r#"{"nodes": [], "links": []}"#,
+            // API 形式の prompt JSON（全値が class_type を持つ）。
+            r#"{"1": {"class_type": "KSampler", "inputs": {}}, "2": {"class_type": "VAEDecode"}}"#,
+            // 接頭辞付き。
+            r#"workflow:{"nodes": [], "links": []}"#,
+            r#"prompt: {"1": {"class_type": "KSampler"}}"#,
+        ];
+        for body in bodies {
+            assert_eq!(
+                classify_records(&[jpeg_com(body)]),
+                TargetType::ComfyUI,
+                "{body}"
+            );
+            assert_eq!(
+                classify_records(&[jpeg_com_with_detail(body, Some(JPEG_COM_A1111_ONE_MARKER))]),
+                TargetType::ComfyUI,
+                "{body}"
+            );
+            assert_eq!(
+                classify_records(&[jpeg_com_with_detail(body, Some(JPEG_COM_A1111_BOTH_MARKERS))]),
+                TargetType::ComfyUI,
+                "{body}"
+            );
+        }
+    }
+
+    /// BOM 固定: ComfyUI の JSON は先頭の UTF-8 BOM が付いていても成立する
+    /// （NovelAI / SwarmUI は parse_json が BOM を除去するため、BOM の位置で成否が
+    /// 変わらないようにする）。両マーカー印が付く本文でも JSON が優先する。
+    #[test]
+    fn comfy_json_with_bom_in_jpeg_comment_is_comfyui() {
+        let bodies = [
+            // 先頭に BOM。
+            "\u{feff}{\"nodes\": [], \"links\": []}",
+            "\u{feff}workflow:{\"nodes\": [], \"links\": []}",
+            "\u{feff}prompt:{\"1\": {\"class_type\": \"KSampler\"}}",
+            // 接頭辞の後に BOM。
+            "workflow:\u{feff}{\"nodes\": [], \"links\": []}",
+            "prompt:\u{feff}{\"1\": {\"class_type\": \"KSampler\"}}",
+            // 空白の後に BOM。
+            "  \u{feff}{\"nodes\": [], \"links\": []}",
+        ];
+        for body in bodies {
+            assert_eq!(
+                classify_records(&[jpeg_com(body)]),
+                TargetType::ComfyUI,
+                "{body:?}"
+            );
+            assert_eq!(
+                classify_records(&[jpeg_com_with_detail(body, Some(JPEG_COM_A1111_ONE_MARKER))]),
+                TargetType::ComfyUI,
+                "{body:?}"
+            );
+        }
+        // 両マーカー印が付く BOM 付き ComfyUI JSON（prompt 内に Steps: と Negative prompt: を含む）。
+        // JSON が不成立だと webui_medium で WebUI に誤判定されるケース。
+        let hybrid = "\u{feff}{\"nodes\": [], \"links\": [1], \"prompt\": \"Steps: 20, Negative prompt: blur, a cat\"}";
+        assert_eq!(
+            classify_records(&[jpeg_com_with_detail(
+                hybrid,
+                Some(JPEG_COM_A1111_BOTH_MARKERS)
+            )]),
+            TargetType::ComfyUI
+        );
+        // 接頭辞 + BOM 付きの本文に両マーカー印でも ComfyUI。
+        let prefixed = "\u{feff}workflow:{\"nodes\": [], \"links\": [], \"prompt\": \"Steps: 20, Negative prompt: blur\"}";
+        assert_eq!(
+            classify_records(&[jpeg_com_with_detail(
+                prefixed,
+                Some(JPEG_COM_A1111_BOTH_MARKERS)
+            )]),
+            TargetType::ComfyUI
+        );
+    }
+
+    /// BOM 固定は COM だけでなく、同じ `is_comfy_prefixed_json` を使う EXIF 担体
+    /// （Make / Model / ImageDescription）にも効く。
+    #[test]
+    fn comfy_json_with_bom_in_exif_carriers_is_comfyui() {
+        let bodies = [
+            "\u{feff}{\"nodes\": [], \"links\": []}",
+            "\u{feff}workflow:{\"nodes\": [], \"links\": []}",
+            "workflow:\u{feff}{\"nodes\": [], \"links\": []}",
+        ];
+        for keyword in ["Make", "Model", "ImageDescription"] {
+            for body in bodies {
+                let record = RecordView {
+                    source: Source::JpegExif,
+                    label: Cow::Borrowed("test"),
+                    body: Cow::Borrowed(body),
+                    keyword: Some(Cow::Borrowed(keyword)),
+                    detail: None,
+                };
+                assert_eq!(
+                    classify_records(&[record]),
+                    TargetType::ComfyUI,
+                    "{keyword} {body:?}"
+                );
+            }
+        }
+    }
+
+    /// COM 内の SwarmUI 設定 JSON（`sui_image_params` / `sui_extra_data` をキーに持つ）は
+    /// SwarmUI と判定する。JSON 本文に A1111 のマーカー文字列が入っても JSON が優先する。
+    #[test]
+    fn swarmui_json_in_jpeg_comment_is_swarmui() {
+        let bodies = [
+            r#"{"sui_image_params": {"prompt": "a cat"}, "sui_extra_data": {}}"#,
+            r#"{"sui_image_params": {"prompt": "a cat"}}"#,
+            r#"{"sui_extra_data": {"model": "sd_xl"}}"#,
+            r#"{"sui_image_params": {"prompt": "Steps: 20, Negative prompt: blur, a cat"}, "sui_extra_data": {}}"#,
+        ];
+        for body in bodies {
+            assert_eq!(
+                classify_records(&[jpeg_com(body)]),
+                TargetType::SwarmUI,
+                "{body}"
+            );
+            assert_eq!(
+                classify_records(&[jpeg_com_with_detail(body, Some(JPEG_COM_A1111_ONE_MARKER))]),
+                TargetType::SwarmUI,
+                "{body}"
+            );
+            assert_eq!(
+                classify_records(&[jpeg_com_with_detail(body, Some(JPEG_COM_A1111_BOTH_MARKERS))]),
+                TargetType::SwarmUI,
+                "{body}"
+            );
+        }
+    }
+
+    /// 汎用 JSON・他形式 JSON・構造検証を通らない JSON は COM で新しい強シグナルを立てない。
+    /// 汎用 JSON や Draw Things 形式は従来どおり（印なし／片マーカーは未仕分け、両マーカーのみ
+    /// 既存の webui_medium）。
+    #[test]
+    fn non_matching_json_in_jpeg_comment_raises_no_new_signal() {
+        let bodies = [
+            // 汎用 2 キー・汎用 4 キー。
+            r#"{"seed": 1, "steps": 20}"#,
+            r#"{"steps":28,"sampler":"k_euler_ancestral","seed":1,"scale":7}"#,
+            r#"{"foo": "bar"}"#,
+            r#"{}"#,
+            r#""a cat""#,
+            r#"[1, 2, 3]"#,
+            // Draw Things 形式（XMP 担体の素性を前提にした検証なので COM では判定しない）。
+            r#"{"c":"a cat","uc":"blur","steps":20,"sampler":"euler","seed":1,"size":"512x512"}"#,
+            // prompt キーがあるだけの JSON は ComfyUI の構造検証を通らない。
+            r#"{"prompt": "a cat"}"#,
+            // workflow は nodes と links の両方が配列である必要がある。
+            r#"{"nodes": []}"#,
+            r#"{"nodes": "x", "links": "y"}"#,
+            // API 形式は全値が class_type を持つ必要がある。
+            r#"{"1": {"class_type": "KSampler"}, "2": {"inputs": {}}}"#,
+            // SwarmUI のキーでも値がオブジェクトでない場合は判定しない。
+            r#"{"sui_image_params": "a cat"}"#,
+            r#"{"sui_image_params": null}"#,
+            r#"{"sui_extra_data": []}"#,
+        ];
+        for body in bodies {
+            assert_eq!(
+                classify_records(&[jpeg_com(body)]),
+                TargetType::None,
+                "{body}"
+            );
+            assert_eq!(
+                classify_records(&[jpeg_com_with_detail(body, Some(JPEG_COM_A1111_ONE_MARKER))]),
+                TargetType::None,
+                "{body}"
+            );
+        }
+        // 両マーカーの印がある場合は既存の印判定（webui_medium）のまま。
+        for body in [
+            r#"{"seed": 1, "steps": 20}"#,
+            r#"{"c":"a cat","uc":"blur","steps":20,"sampler":"euler","seed":1,"size":"512x512"}"#,
+        ] {
+            assert_eq!(
+                classify_records(&[jpeg_com_with_detail(body, Some(JPEG_COM_A1111_BOTH_MARKERS))]),
+                TargetType::WebUI,
+                "{body}"
             );
         }
     }
