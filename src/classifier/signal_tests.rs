@@ -121,6 +121,7 @@ fn representative_cells_flag_the_expected_signal() {
         ("jpeg_com/no_marker", "swarm_json", &["sui"]),
         ("jpeg_com/no_marker", "generic_json", &[]),
         ("jpeg_com/no_marker", "draw_things", &[]),
+        ("jpeg_com/no_marker", "invokeai_json", &[]),
         ("jpeg_com/both_markers", "a1111", &["webui_medium"]),
         ("jpeg_com/both_markers", "comfy_version", &["comfy_strong"]),
         ("jpeg_com/both_markers", "plain_text", &["webui_medium"]),
@@ -128,11 +129,13 @@ fn representative_cells_flag_the_expected_signal() {
         ("jpeg_com/both_markers", "swarm_json", &["sui"]),
         ("jpeg_com/both_markers", "generic_json", &["webui_medium"]),
         ("jpeg_com/both_markers", "draw_things", &["webui_medium"]),
+        ("jpeg_com/both_markers", "invokeai_json", &["webui_medium"]),
         ("jpeg_com/one_marker", "a1111", &["weak_webui_jpeg_com"]),
         ("jpeg_com/one_marker", "comfy_json", &["comfy_strong"]),
         ("jpeg_com/one_marker", "swarm_json", &["sui"]),
         ("jpeg_com/one_marker", "generic_json", &["weak_webui_jpeg_com"]),
         ("jpeg_com/one_marker", "draw_things", &["weak_webui_jpeg_com"]),
+        ("jpeg_com/one_marker", "invokeai_json", &["weak_webui_jpeg_com"]),
         ("av_mp4meta/prompt", "comfy_json", &["comfy_strong"]),
         ("av_mp4meta/parameters", "a1111", &["webui_strong"]),
         ("av_matroska/comment", "a1111", &["webui_medium"]),
@@ -461,4 +464,39 @@ fn conflict_jpeg_comment_comfy_json_and_webui_strong() {
     }
     assert_eq!(active_signals(&sink), vec!["comfy_strong", "webui_strong"]);
     assert_eq!(sink.decide(), Some(TargetType::ComfyUI));
+}
+
+/// 単一本文のハイブリッド JSON は、該当する形式のシグナルをすべて立て、
+/// 別レコードで各形式が立つ競合と同じ優先順位（SwarmUI > ComfyUI > NovelAI）で決まる。
+#[test]
+fn jpeg_comment_hybrid_json_raises_all_matching_signals() {
+    let cases: [(&str, &[&str], TargetType); 3] = [
+        (
+            r#"{"sui_image_params":{"prompt":"cat"},"steps":28,"sm":true}"#,
+            &["sui", "novelai_strong"],
+            TargetType::SwarmUI,
+        ),
+        (
+            r#"{"nodes":[],"links":[],"sui_image_params":{"prompt":"cat"}}"#,
+            &["sui", "comfy_strong"],
+            TargetType::SwarmUI,
+        ),
+        (
+            r#"{"nodes":[],"links":[],"steps":28,"sm":true}"#,
+            &["comfy_strong", "novelai_strong"],
+            TargetType::ComfyUI,
+        ),
+    ];
+    for (body, expected_signals, expected_target) in cases {
+        let mut sink = ClassifierSink::default();
+        sink.on_record(&RecordView {
+            source: Source::JpegComment,
+            label: Cow::Borrowed("test"),
+            body: Cow::Borrowed(body),
+            keyword: None,
+            detail: None,
+        });
+        assert_eq!(active_signals(&sink), expected_signals, "{body}");
+        assert_eq!(sink.decide(), Some(expected_target), "{body}");
+    }
 }
